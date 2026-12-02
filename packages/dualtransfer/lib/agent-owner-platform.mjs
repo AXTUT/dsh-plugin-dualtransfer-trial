@@ -1,7 +1,7 @@
 // Internal ownership adapter, not a public Tool/Service. No weak OS fallbacks.
 import { spawn, spawnSync } from 'node:child_process';
-import { Worker } from 'node:worker_threads';
-import { constants, closeSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { Worker, getEnvironmentData } from 'node:worker_threads';
+import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,10 +12,12 @@ const windowsScript = path.join(here, 'native', 'owner-windows.ps1');
 const windowsExecutable = path.join(here, 'native', 'owner-windows.exe');
 const windowsProvenance = path.join(here, 'native', 'NATIVE-CONSOLE-BUILD-PROVENANCE.json');
 const MAX_ASSEMBLY_BYTES = 512 * 1024;
-const NATIVE_SOURCE_SHA256 = 'c6f53faf118f468f4030b5b6a91e74c85371c64beec4a11d38a92bf32ac88293';
+const NATIVE_SOURCE_SHA256 = 'a5b4fd689a3dc9b70cbf403a13937bc2cc3571a1810c65243bb3f3a6dcdec872';
 const PROTOCOL = 'dsh-owner-native-v1';
 const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_TRANSPORT = 12 * 1024 * 1024;
+const MAX_CORE_BYTES = 32 * 1024 * 1024;
+const MAX_CORE_TRANSPORT = 48 * 1024 * 1024;
 const TIMEOUT = 30_000;
 const SAFE_CODES = new Set([
   'OWNER_NATIVE_INPUT', 'OWNER_NATIVE_UNSUPPORTED', 'OWNER_NATIVE_UNAVAILABLE',
@@ -81,8 +83,13 @@ function checkedProcess(value, expectedPid) {
     birth: value.birth, boot: value.boot, guardScope: value.guardScope,
     capabilities: Object.freeze(capabilities) });
 }
-function decodeReply(text) {
-  if (typeof text !== 'string' || Buffer.byteLength(text) > MAX_TRANSPORT) {
+function coreInspection(request) {
+  // Core recovery reuses the original read-only native inspection path. Never
+  // widen owner records, arbitrary filenames, input frames, or mutation limits.
+  return request.operation === 'file' && request.action === 'inspect' && request.name === 'journal.json';
+}
+function decodeReply(text, maxBytes = MAX_TRANSPORT) {
+  if (typeof text !== 'string' || Buffer.byteLength(text) > maxBytes) {
     refuse('OWNER_NATIVE_OUTPUT');
   }
   let result;
@@ -184,25 +191,45 @@ function windowsCommand() {
   // Never inherit NODE_OPTIONS, debugger switches, COMPLUS/DOTNET hooks/tokens.
   if (process.platform !== 'win32' || process.arch !== 'x64' ||
       !/^c:\\windows$/i.test(process.env.SystemRoot ?? '')) refuse('OWNER_NATIVE_UNSUPPORTED');
-  return { evidence: windowsArtifactEvidence(), command: windowsExecutable, args: [],
+  const evidence = windowsArtifactEvidence();
+  let command = windowsExecutable, cwd = here;
+  if (command.length >= 260) {
+    // CreateProcess/CLR reject the long .generations path. Use this profile's
+    // existing package entry only when it resolves to the exact verified image.
+    const profile = getEnvironmentData('dsh-plugin-dualtransfer.profileDirectory');
+    if (typeof profile !== 'string' || !path.isAbsolute(profile)) refuse('OWNER_NATIVE_UNAVAILABLE');
+    cwd = path.join(profile, 'node_modules', 'dsh-plugin-dualtransfer', 'lib');
+    command = path.join(cwd, 'native', 'owner-windows.exe');
+    try {
+      if (command.length >= 260 || path.relative(realpathSync(command), realpathSync(windowsExecutable)) !== '') {
+        refuse('OWNER_NATIVE_UNAVAILABLE');
+      }
+      const image = readPackageArtifact(command, MAX_ASSEMBLY_BYTES, 512);
+      if (image.length !== evidence.nativeAssemblyBytes || createHash('sha256').update(image).digest('hex') !== evidence.nativeAssemblySha256) {
+        refuse('OWNER_NATIVE_UNAVAILABLE');
+      }
+    } catch { refuse('OWNER_NATIVE_UNAVAILABLE'); }
+  }
+  return { evidence, command, cwd, args: [],
     env: { SystemRoot: 'C:\\Windows', WINDIR: 'C:\\Windows',
       PATH: 'C:\\Windows\\System32;C:\\Windows' } };
 }
 function requestWindows(request) {
-  const { command, args, env, evidence } = windowsCommand();
+  const { command, args, cwd, env, evidence } = windowsCommand();
   const input = `${JSON.stringify({ ...request, ...evidence })}\n`;
   if (Buffer.byteLength(input) > MAX_TRANSPORT) refuse('OWNER_NATIVE_LIMIT');
+  const maxOutput = coreInspection(request) ? MAX_CORE_TRANSPORT : MAX_TRANSPORT;
   let child;
   try {
     child = spawnSync(command, args, { shell: false, windowsHide: true,
-      cwd: here, env, input, encoding: 'utf8', timeout: TIMEOUT,
-      killSignal: 'SIGKILL', maxBuffer: MAX_TRANSPORT });
+      cwd, env, input, encoding: 'utf8', timeout: TIMEOUT,
+      killSignal: 'SIGKILL', maxBuffer: maxOutput });
   } catch { refuse('OWNER_NATIVE_UNAVAILABLE'); }
   if (child.error?.code === 'ETIMEDOUT') refuse('OWNER_NATIVE_TIMEOUT');
   if (child.error || child.signal || child.status !== 0 || child.stderr?.length) {
     refuse('OWNER_NATIVE_UNAVAILABLE');
   }
-  return decodeReply(child.stdout);
+  return decodeReply(child.stdout, maxOutput);
 }
 function requestDarwin(operation, identity, directoryFd) {
   if (process.platform !== 'darwin') refuse('OWNER_NATIVE_UNSUPPORTED');
@@ -536,9 +563,10 @@ export function nativeFileOperation(options) {
   const reply = requestWindows(request);
   const identity = checkedTriple(reply.identity);
   if (options.action === 'mkdir') return identity;
-  if (!Number.isInteger(reply.bytes) || reply.bytes < 0 || reply.bytes > MAX_BYTES ||
+  const maxBytes = coreInspection(request) ? MAX_CORE_BYTES : MAX_BYTES;
+  if (!Number.isInteger(reply.bytes) || reply.bytes < 0 || reply.bytes > maxBytes ||
       !/^[0-9a-f]{64}$/.test(reply.sha256 ?? '') || typeof reply.data !== 'string' ||
-      reply.data.length > Math.ceil(MAX_BYTES / 3) * 4) refuse('OWNER_NATIVE_OUTPUT');
+      reply.data.length > Math.ceil(maxBytes / 3) * 4) refuse('OWNER_NATIVE_OUTPUT');
   const bytes = Buffer.from(reply.data, 'base64');
   if (bytes.toString('base64') !== reply.data || bytes.length !== reply.bytes ||
       createHash('sha256').update(bytes).digest('hex') !== reply.sha256) refuse('OWNER_NATIVE_OUTPUT');
@@ -567,7 +595,7 @@ export function createDirectoryQuerySession(directories) {
   if (!Array.isArray(directories) || directories.length < 1 || directories.length > 128 ||
       !directories.every(entry => object(entry) && typeof entry.path === 'string' &&
         entry.path.length <= 24_000 && !entry.path.includes('\0') && triple(entry.identity))) refuse('OWNER_NATIVE_INPUT');
-  const { command, env, evidence } = windowsCommand();
+  const { command, cwd, env, evidence } = windowsCommand();
   const initialRequest = { operation: 'holdQueries', ...evidence,
     directories: directories.map(entry => ({ path: entry.path, identity: {
       dev: entry.identity.dev, ino: entry.identity.ino, birth: entry.identity.birth,
@@ -581,7 +609,7 @@ export function createDirectoryQuerySession(directories) {
   const completion = new Promise((ok, no) => { resolveClose = ok; rejectClose = no; });
   readiness.catch(() => {}); completion.catch(() => {});
   const worker = new Worker(new URL('./agent-owner-directory-worker.mjs', import.meta.url), {
-    execArgv: [], workerData: { command, cwd: here, env, initialRequest, buffer,
+    execArgv: [], workerData: { command, cwd, env, initialRequest, buffer,
       timeout: TIMEOUT, maxBytes: MAX_TRANSPORT },
   });
   const fail = code => {
@@ -655,7 +683,7 @@ export function createDirectoryQuerySession(directories) {
         catch (error) { abort(SAFE_CODES.has(error?.code) ? error.code : 'OWNER_NATIVE_OUTPUT'); throw error; }
       }
     }
-    if (Atomics.load(header, 0) !== 2 || Atomics.load(header, 3) !== sequence) {
+    if (Atomics.load(header, 0) !== 2 || Atomics.load(header, 3) !== sequence || Atomics.load(header, 2) !== 1) {
       abort('OWNER_NATIVE_ANCHOR_UNKNOWN'); refuse('OWNER_NATIVE_ANCHOR_UNKNOWN');
     }
     const length = Atomics.load(header, 1);
@@ -694,12 +722,12 @@ export async function acquireKernelGuard(options) {
 }
 
 function keepWindows(request) {
-  const { command, args, env, evidence } = windowsCommand();
+  const { command, args, cwd, env, evidence } = windowsCommand();
   const input = `${JSON.stringify({ ...request, ...evidence })}\n`;
   if (Buffer.byteLength(input) > MAX_TRANSPORT) refuse('OWNER_NATIVE_LIMIT');
   return new Promise((resolve, reject) => {
     let child;
-    try { child = spawn(command, args, { shell: false, windowsHide: true, cwd: here, env,
+    try { child = spawn(command, args, { shell: false, windowsHide: true, cwd, env,
       stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch { reject(failure('OWNER_NATIVE_ANCHOR_UNKNOWN')); return; }
     let ready = false;

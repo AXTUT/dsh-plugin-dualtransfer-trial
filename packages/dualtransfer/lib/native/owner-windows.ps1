@@ -258,6 +258,7 @@ namespace DSHOwnerNative {
  }
  public static class Native {
   private const int MaxBytes = 8 * 1024 * 1024;
+   private const int MaxCoreBytes = 32 * 1024 * 1024;
   private const uint ReadControl = 0x00020000, Synchronize = 0x00100000;
   private const uint ReadAttributes = 0x80, ReadData = 1, WriteData = 2;
   private const long FileTimeEpoch = 116444736000000000L;
@@ -767,10 +768,10 @@ namespace DSHOwnerNative {
    long actual;
    if (!Api.SetFilePointerEx(handle, position, out actual, 0) || actual != position) Fail("OWNER_NATIVE_IO_UNKNOWN");
   }
-  private static byte[] ReadAll(SafeFileHandle handle) {
+  private static byte[] ReadAll(SafeFileHandle handle, int maxBytes = MaxBytes) {
    StandardInfo standard;
    if (!Api.GetStandard(handle, 1, out standard, (uint)Marshal.SizeOf(typeof(StandardInfo))) ||
-       standard.EndOfFile < 0 || standard.EndOfFile > MaxBytes) Fail("OWNER_NATIVE_LIMIT");
+       standard.EndOfFile < 0 || standard.EndOfFile > maxBytes) Fail("OWNER_NATIVE_LIMIT");
    Seek(handle, 0);
    byte[] result = new byte[(int)standard.EndOfFile];
    int offset = 0;
@@ -812,6 +813,8 @@ namespace DSHOwnerNative {
   private static object FileOperation(string parent, FileIdentity expectedParent, string name, string action,
       FileIdentity expected, string expectedHash, string data, int payloadLength) {
    Name(name);
+   // Only the established Core journal inspection may read more than owner files.
+   int maxBytes = action == "inspect" && name == "journal.json" ? MaxCoreBytes : MaxBytes;
    bool create = action == "create" || action == "mkdir";
    bool directory = action == "mkdir";
    bool write = action == "create" || action == "replace" || action == "append";
@@ -843,7 +846,7 @@ namespace DSHOwnerNative {
        CheckKind(file, true); CheckPrivate(file); Match(Identify(file), identity);
        return new DirectoryResult(identity);
       }
-      byte[] old = ReadAll(file);
+      byte[] old = ReadAll(file, maxBytes);
       if (create && old.Length != 0) Fail("OWNER_NATIVE_IO_UNCERTAIN");
       if (expectedHash != null && Hash(old) != expectedHash) Fail("OWNER_NATIVE_HASH_MISMATCH");
       byte[] wanted = old;
@@ -863,7 +866,7 @@ namespace DSHOwnerNative {
        if (action != "append" && !Api.SetEndOfFile(file)) Fail("OWNER_NATIVE_IO_UNCERTAIN");
        if (!Api.FlushFileBuffers(file)) Fail("OWNER_NATIVE_IO_UNCERTAIN");
       }
-      byte[] readback = ReadAll(file);
+      byte[] readback = ReadAll(file, maxBytes);
       if (!Equal(readback, wanted)) Fail("OWNER_NATIVE_IO_UNCERTAIN");
       chain.Verify(); CheckKind(file, false); CheckPrivate(file); Match(Identify(file), identity);
       FileResult result = new FileResult(); result.identity = identity;
@@ -895,6 +898,7 @@ using System.Web.Script.Serialization;
 namespace DSHOwnerNative {
  public static class ConsoleHost {
   private const int MaxTransport = 12 * 1024 * 1024;
+  private const int MaxCoreTransport = 48 * 1024 * 1024;
   private const int MaxAssembly = 512 * 1024;
   private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
   private static readonly HashSet<string> SafeCodes = new HashSet<string>(StringComparer.Ordinal) {
@@ -1004,9 +1008,9 @@ namespace DSHOwnerNative {
    }
    return new Dictionary<string, object> { { "ok", true }, { "identities", identities }, { "mismatchIndex", -1 } };
   }
-  private static void Emit(JavaScriptSerializer serializer, object reply) {
+  private static void Emit(JavaScriptSerializer serializer, object reply, int maxBytes = MaxTransport) {
    string output = serializer.Serialize(reply);
-   if (Utf8.GetByteCount(output) >= MaxTransport) throw new SafeFailure("OWNER_NATIVE_LIMIT");
+   if (Utf8.GetByteCount(output) >= maxBytes) throw new SafeFailure("OWNER_NATIVE_LIMIT");
    Console.Out.WriteLine(output); Console.Out.Flush();
   }
   private static int FixedFailure(Exception exception) {
@@ -1086,6 +1090,11 @@ namespace DSHOwnerNative {
     }
     // Nonkeepers require EOF BEFORE any native operation or business side effect.
     if (WireInput.ReadByte() >= 0) throw new SafeFailure("OWNER_NATIVE_INPUT");
+    // Input and keeper frames stay at 12 MiB. Only this fixed read-only Core
+    // response needs room for base64 plus its original identity/hash envelope.
+    int maxOutput = operation == "file" && Text(request, "action") == "inspect" &&
+     Text(request, "name") == "journal.json" ? MaxCoreTransport : MaxTransport;
+    serializer.MaxJsonLength = maxOutput;
     object reply;
     switch (operation) {
      case "identity": reply = Native.Identity((uint)Integer(request, "pid")); break;
@@ -1100,7 +1109,7 @@ namespace DSHOwnerNative {
        Text(request, "ioGuardKey", true), ProcessId(Field(request, "ownerProcess"))); break;
      default: throw new SafeFailure("OWNER_NATIVE_INPUT");
     }
-    Emit(serializer, reply); return 0;
+    Emit(serializer, reply, maxOutput); return 0;
    } catch (Exception exception) {
     if (lease != null) { try { lease.Dispose(); } catch { } }
     if (ready) return 1;

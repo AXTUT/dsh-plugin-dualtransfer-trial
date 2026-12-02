@@ -1,6 +1,6 @@
 # Git 项目协作
 
-候选版本：`0.2.0-candidate.6.9.reboot.3.project.3`。基线是本机实际安装的 `market.3`，本轮在独立目录开发；现有 profile、已配对连接和用户工作项目保持原状。
+Mac 和 Windows 使用同一个 `dsh-plugin-dualtransfer@0.2.5` 安装包。这次修复关停中断后的恢复，Git 项目协作的入口和流程不变。安装要求和平台验收范围见 [README](<../README.md>)。
 
 ## 选择协作方式
 
@@ -9,7 +9,7 @@
 | 分支并行 parallel | 独立 worktree、独立工作分支 | 各自的工作分支，保留两个版本 |
 | 共同基线 shared | 仍是独立 worktree、独立工作分支 | 同一个目标分支，经预览和合并汇总双方提交 |
 
-共同版本指同一 Git 提交，不是两端编辑器的逐键同步。任务通信继续使用原有 DualTransfer 连接；项目文件通过登记的 Git origin 获取和发布，两者各自保留身份及权限检查。
+共同版本指同一 Git 提交，不是两端编辑器的逐键同步。任务通信继续使用原有 DualTransfer 连接；项目文件通过登记的 Git origin 获取和发布，两者各自保留身份及权限检查。两端使用同一个插件包，不代表所有平台业务组合都已端到端验收。
 
 ## 首次登记
 
@@ -31,6 +31,8 @@
 - **发布 publish**：parallel 发布本端工作分支，shared 发布共同目标分支。始终普通 non-force push。远端先被另一端更新时，重新预览、集成，再发布；保留本端提交。
 - **解绑 unbind**：撤销本机会话的项目映射，保留 worktree、修改、提交和冲突供用户处理，不自动清理。
 
+以上是插件保留的业务流程；本次未重跑插件内 Git 业务操作。
+
 提交使用项目现有 Git 身份配置。缺少身份或远端凭据时返回实际错误，原提交和工作区留存。
 
 ## 交接带版本的任务
@@ -45,15 +47,17 @@ Agent 工具 `dualtransfer_project` 提供 list、status、diff、checkpoint、p
 
 ## 环境与限制
 
-- Node.js 24+、Git 2.38+；本轮 Mac 实际 Git 为 2.50.1。Git 需支持 `merge-tree --write-tree`。project.3 在插件设置中增加本机 `projectGitExecutable`：留空使用 `git`，或填写已有 Git 可执行文件绝对路径。路径由本机用户设置，经 Host 传给同一个项目核心；Agent 工具和 RPC 操作参数不接受路径覆盖，不改 PATH，也不自动安装或发现 Git。该字段不是 volatile 绑定参数，修改时按宿主普通配置重载流程生效，文件安装与 fresh JS 生效仍须分别核实。
-- Windows 若已有 GitHub Desktop，可在本机核实对应版本的 `resources/app/git/cmd/git.exe` 后填写完整路径，不硬编码另一台电脑的用户名或版本。测试 kit 的 `--git` 则只选择本轮验证所用的 Git，不替用户保存插件设置。project.1 的首次 Windows 验证停于 `git --version` 的 `ENOENT`，54 项均未开始；project.2 仍属未接通此正式 Host 设置的历史候选，其结果单独留存。
-- project.2 保留 Git 的 `GIT_CONFIG_NOSYSTEM`、`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_SYSTEM` 三个配置文件选择变量，同时继续清除仓库重定位和临时命令配置注入；隔离测试只使用新建私有 HOME、global/system 配置，不读取真实用户或系统 Git 配置。生产仍使用用户原有的 Git 身份和凭据配置。
-- Harness 声明范围沿用 `0.2.1-rc.2 || >=0.2.2-rc.1 <0.2.3-0`，六项 SDK peer 版本、Native 和试用条款沿用基线。
-- GitHub HTTPS/SSH 使用已知等价身份规则；其它网络 origin 保留原路径及 `.git` 后缀。本地 bare remote 用于隔离定向测试。URL 内密码、令牌、query 和 fragment 不作为登记凭据；凭据由 Git 自身处理。
+- Node.js 24+、Git 2.38+；Git 需支持 `merge-tree --write-tree`。project.3 历史记录中的 Mac Git 为 2.50.1，不是本次重新测试的环境。插件设置中的本机 `projectGitExecutable` 留空时使用 `git`，或填写已有 Git 可执行文件绝对路径。路径由本机用户设置，经 Host 传给同一个项目核心；Agent 工具和 RPC 操作参数不接受路径覆盖，不改 PATH，也不自动安装或发现 Git。该字段不是 volatile 绑定参数，修改时按宿主普通配置重载流程生效，文件安装与 fresh JS 生效仍须分别核实。
+- Windows 若已有 GitHub Desktop，可在本机核实对应版本的 `resources/app/git/cmd/git.exe` 后填写完整路径，不硬编码另一台电脑的用户名或版本。历史测试 kit 的 `--git` 只选择对应验证使用的 Git，不替用户保存插件设置。project.1 首次 Windows 验证停于 `git --version` 的 `ENOENT`，54 项均未开始；project.2 是尚未接通此正式 Host 设置的历史候选，其结果单独留存。
+- 自 project.2 保留的 Git 配置规则：保留 `GIT_CONFIG_NOSYSTEM`、`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_SYSTEM` 三个配置文件选择变量，继续清除仓库重定位和临时命令配置注入。历史隔离测试使用新建私有 HOME、global/system 配置，不读取真实用户或系统 Git 配置。生产仍使用用户原有的 Git 身份和凭据配置。本次没有重跑这些 Git 测试。
+- Harness 声明范围沿用 `0.2.1-rc.2 || >=0.2.2-rc.1 <0.2.3-0`，六项 SDK peer 版本、Native 和试用条款逐字节沿用固定 7.0 原包。
+- GitHub HTTPS/SSH 使用已知等价身份规则；其它网络 origin 保留原路径及 `.git` 后缀。历史隔离定向测试使用本地 bare remote。URL 内密码、令牌、query 和 fragment 不作为登记凭据；凭据由 Git 自身处理。
 - 工作区、项目登记与预览有会话及实例边界；列表按本地 session 隔离。关闭会等待已接纳 Git 子进程的真实 close 和输出结束。
 - 显式路径上限 200；输出及登记元数据有界。外部进程同时直接修改同一 index 不属于本功能的原子排他保证。
-- 非开源 UNLICENSED 评估试用版，勿用于生产。项目工作目录可能包含秘密，发送任务和发布 Git 提交前请检查所选内容。
+- 非开源 `UNLICENSED` 免费试用评估版，完整条款见[实验版试用说明](<../TRIAL-TERMS.md>)。第三方组件的许可证和权利不受本项目试用说明缩减。项目工作目录可能包含秘密，发送任务和发布 Git 提交前请检查所选内容。
 
 ## 验证如何解读
 
-本轮证据分别记录真实本地 Git、内存/私有存储桥接、纯 UI DTO/围栏及 Windows 同字节结果。纯 UI 测试不等于浏览器实机验收，替身传输不等于真实跨机传输或模型端到端验收。以随包验证报告的实际完成项为准；历史版本结果保留为历史结果。
+本版未重跑 Git 或实体双机业务全流程。此前各候选版的结果仍对应原版本。本机 Mac 已用相同的恢复代码恢复真实重启遗留；本版没有新增 Windows 现场安装、启动或重启验收。
+
+「使用帮助 → 查报错」仅对输入作本地静态匹配，不上传、不调用模型、不自动执行业务；这项说明不扩展为整个插件无网络。跨机通信和 Git 的网络、记录及权限边界见[README](<../README.md>)。本次文档与核验使用 AI 协助。

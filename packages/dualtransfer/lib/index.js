@@ -1,12 +1,14 @@
 import z from '@deepseek-ai/schemastery';
 import { randomUUID } from 'node:crypto';
 import { types } from 'node:util';
+import { setEnvironmentData } from 'node:worker_threads';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { Session, SessionId } from '@deepseek-ai/dsh-session';
 import { createConfigSchema } from './config.mjs';
 import { createAgentOnlyController, createAgentOnlyRpcHandler } from './agent-plugin.mjs';
 import { failure } from './private-fs.mjs';
+import { createAgentSessionRpcHandler } from './agent-session-rpc.mjs';
 import { createProjectBridge, createProjectRpcHandler, registerProjectTool } from './project-integration.mjs';
 const SESSION = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$(?![\s\S])/u;
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\s\S])/u;
@@ -153,7 +155,10 @@ export function apply(ctx, config = {}) {
   return ctx.effect(() => {
     const releaseEntry = reserveEntry(ctx);
     let controller;
-    try { controller = createAgentOnlyController({ ctx, defineTool, createUserMessage, Session, SessionId }); }
+    try {
+      if (process.platform === 'win32') setEnvironmentData('dsh-plugin-dualtransfer.profileDirectory', ctx.get('profileContext')?.dir);
+      controller = createAgentOnlyController({ ctx, defineTool, createUserMessage, Session, SessionId });
+    }
     catch (error) { releaseEntry(); throw error; }
     const disposers = []; let closed = false, projects;
     const manager = createAgentOperationManager(controller, () => closed);
@@ -178,11 +183,14 @@ export function apply(ctx, config = {}) {
         const rpc = getter.call(connection);
         const agent = createAgentOnlyRpcHandler(ctx, connection, controller, (ownerCtx, sessionId, options) => resolveLocalContext(ownerCtx, sessionId,
           { ...options, assertCurrent: () => !closed && (options.assertCurrent === undefined || options.assertCurrent() === true) }));
+        const session = createAgentSessionRpcHandler(ctx, connection, controller, (ownerCtx, sessionId, options) => resolveLocalContext(ownerCtx, sessionId,
+          { ...options, assertCurrent: () => !closed && (options.assertCurrent === undefined || options.assertCurrent() === true) }));
         const compatibility = createRpcHandler(ctx, connection, manager, () => closed);
         const project = createProjectRpcHandler(connection, projects, () => closed);
         return rpc.handle(RPC_CHANNEL, async (method, ...args) => {
           if (method === 'project') return project(method, ...args);
           if (method === 'agent') return agent(method, ...args);
+          if (method === 'session') return session(method, ...args);
           const reply = await compatibility(method, ...args);
           // A retained C4 operation must still switch the new renderer to the Agent-only panel.
           return reply.ok ? { ...reply, value: { ...reply.value, agentOnly: true } } : reply;
@@ -191,6 +199,12 @@ export function apply(ctx, config = {}) {
     } catch (error) {
       closed = true; Promise.all([controller.dispose(), projects?.close(), ...retire()]).then(releaseEntry, () => {}); throw error;
     }
+    // Product startup is independent of a receiving Agent. Native alone may
+    // expose a prior grant to the existing-binding tick; startup never binds.
+    // Its original controller failure remains visible through read-only status.
+    Promise.resolve().then(() => {
+      if (!closed) return ctx.agents.withoutInitiator(() => controller.start(() => !closed));
+    }).catch(() => {});
     let disposal = null;
     return () => {
       // A second teardown must observe the same real outcome, never turn a failed drain into a no-op success.

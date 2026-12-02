@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 export const failure = code => Object.assign(new Error(code), { code });
 export function safeDirectory(directory, { create = false } = {}) {
   if (typeof directory !== 'string' || !path.isAbsolute(directory) || path.resolve(directory) === path.parse(directory).root) throw failure('PRIVATE_PATH_INVALID');
@@ -20,7 +20,7 @@ export function safeDirectory(directory, { create = false } = {}) {
   }
   return true;
 }
-export function readPrivate(file) {
+export function readPrivate(file, { sha256 } = {}) {
   if (!safeDirectory(path.dirname(file))) return null;
   const directory = fs.lstatSync(path.dirname(file));
   if (process.platform !== 'win32' && (directory.mode & 0o077)) throw failure('PRIVATE_DIRECTORY_MODE');
@@ -33,6 +33,7 @@ export function readPrivate(file) {
     if (!st.isFile() || st.dev !== before.dev || st.ino !== before.ino || st.nlink !== 1 || st.size > 16 * 1024 * 1024
       || (process.platform !== 'win32' && (st.mode & 0o077))) throw failure('PRIVATE_FILE_UNSAFE');
     const bytes = fs.readFileSync(fd), text = bytes.toString('utf8');
+    if (sha256 !== undefined && createHash('sha256').update(bytes).digest('hex') !== sha256) throw failure('PRIVATE_FILE_CHANGED');
     if (!Buffer.from(text).equals(bytes)) throw failure('PRIVATE_FILE_CORRUPT');
     try { return JSON.parse(text); } catch { throw failure('PRIVATE_FILE_CORRUPT'); }
   } catch (e) { if (e.code === 'ENOENT') return null; throw e; }

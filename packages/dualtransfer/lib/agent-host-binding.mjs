@@ -8,9 +8,11 @@ import { decodeAgentTaskEvent } from './agent-task-service.mjs';
 import { getAgentNodeProviderErrorCode } from './agent-node-provider.mjs';
 import { isAgentReceipt } from './agent-receipt.mjs';
 import { openCore, notificationPrompt, limits as coreLimits } from './vendor/core.mjs';
-import { openCore as openOwnedCore } from './agent-owned-core.mjs';
-import { assertRuntimeCapability, beginRuntimeBarrier, failRuntimeBarrier, createFailureLatch, brandAgentFailure } from './agent-failure.mjs';
+import { openCore as openOwnedCore, createRuntimeAuthorityGuard } from './agent-owned-core.mjs';
+import { assertRuntimeCapability, beginRuntimeBarrierAsync, failRuntimeBarrierAsync, createFailureLatch, brandAgentFailure } from './agent-failure.mjs';
 import { createTransportReader, ReaderError } from './vendor/reader.mjs';
+import { bindingResourcePaths, bindingResumeProofMatchesQuery } from './agent-binding-format.mjs';
+import { normalizeChannelRenewalGrant } from './agent-existing-binding-format.mjs';
 
 // Only this Host's verified pump boundary may classify a read observation.
 const RETRYABLE_READ_ERRORS = new WeakSet();
@@ -83,7 +85,7 @@ function toolErrorCode(error) {
 }
 const sameScope = (a, b) => !!a && !!b && SCOPE_KEYS.every(k => a[k] === b[k]);
 const settled = values => Promise.allSettled(values).then(results => { if (results.some(r => r.status === 'rejected')) fail('HOST_DRAIN_FAILED'); });
-function track(set, work) {
+function trackWork(set, work) {
   const result = Promise.resolve().then(work); set.add(result);
   result.then(() => set.delete(result), () => set.delete(result)); return result;
 }
@@ -95,7 +97,7 @@ function onceDisposer(dispose) {
 /** No I/O, clocks, registry lookup, UUIDs, provider or transport calls at construction.
  * The optional second argument is a trusted, in-process test seam, never a tool input. */
 export function createAgentHostBinding(input, seams = {}) {
-  const opts = exact(input, ['ctx', 'directory', 'provider', 'transport', 'defineTool', 'createUserMessage', 'now', 'runtime'],
+  const opts = exact(input, ['ctx', 'directory', 'provider', 'transport', 'defineTool', 'createUserMessage', 'now', 'runtime', 'assertAuthority'],
     ['ctx', 'directory', 'provider', 'transport', 'defineTool', 'createUserMessage'], 'HOST_OPTIONS_INVALID');
   const { ctx, directory, provider, transport, defineTool, createUserMessage, runtime } = opts;
   assertRuntimeCapability(runtime);
@@ -106,7 +108,9 @@ export function createAgentHostBinding(input, seams = {}) {
   if (!ctx || typeof ctx !== 'object' || typeof directory !== 'string' || !path.isAbsolute(directory)
     || path.resolve(directory) !== directory || directory.includes('\0') || directory === path.parse(directory).root || !provider || !transport
     || typeof defineTool !== 'function' || typeof createUserMessage !== 'function' || typeof clock !== 'function') fail('HOST_OPTIONS_INVALID');
-  const deps = exact(seams, ['openCore', 'createReader', 'createDispatcher', 'createTools', 'ensureDirectory', 'readPrivate', 'writePrivate', 'acquireOwner', 'uuid', 'token', 'owners'], [], 'HOST_OPTIONS_INVALID');
+  const deps = exact(seams, ['openCore', 'createReader', 'createDispatcher', 'createTools', 'ensureDirectory', 'readPrivate', 'writePrivate', 'acquireOwner', 'uuid', 'token', 'owners', 'assertAuthority'], [], 'HOST_OPTIONS_INVALID');
+  const runtimeAuthority = createRuntimeAuthorityGuard(runtime, opts.assertAuthority ?? deps.assertAuthority);
+  if (opts.assertAuthority !== undefined && typeof opts.assertAuthority !== 'function') fail('HOST_OPTIONS_INVALID');
   const io = {
     ensureDirectory: deps.ensureDirectory ?? (root => safeDirectory(root, { create: true })),
     read: deps.readPrivate ?? readPrivate, write: deps.writePrivate ?? atomicPrivate,
@@ -115,69 +119,209 @@ export function createAgentHostBinding(input, seams = {}) {
   };
   let owners = deps.owners;
   const owner = Object.freeze({});
-  const bookFile = path.join(directory, 'agent-host-bindings.json');
-  let closed = false, poisoned = false, lease = null, loaded = false, current = null, lastTime = 0;
+  const originalBookFile = path.join(directory, 'agent-host-bindings.json');
+  const currentBookFile = path.join(directory, 'agent-host-bindings-current.json');
+  let bookFile = originalBookFile, freshSource = null;
+  let closed = false, poisoned = false, lease = null, loaded = false, current = null, lastTime = 0, invalidError = null, existingOwnerOnly = false;
   let authorityVersion = 0, bindTail = Promise.resolve(), disposePromise = null, book = { schema: 2, kind: 'agent-host-v1', blocked: false, records: [], revisionTail: 0 };
   const operations = new Map(), bindCalls = new Set(), retirements = new Set();
   // Private per-invocation capability: frozen vendor tools do not pass exec to
   // core.complete. AsyncLocalStorage preserves the original caller across awaits
   // without a mutable global "last caller" or changes to Core/tool wire formats.
   const completionContext = new AsyncLocalStorage(), completedFacts = new WeakSet();
+  // This hook only revokes memory capabilities. The retained row, lease, Core and
+  // pending work remain evidence; no transport callback or disposer runs here.
+  function invalidate(error) {
+    if (invalidError) return;
+    try { invalidError = error instanceof Error ? error : failure('HOST_AUTHORITY_RETIRED'); }
+    catch { invalidError = failure('HOST_AUTHORITY_RETIRED'); }
+    authorityVersion++;
+    const r = current;
+    if (r) {
+      r.authorityRevoked = true; r.initialized = false; r.toolsReady = false;
+      r.localReadinessPublished = false; r.observedLocalReady = false; r.observedPeerReady = false;
+      r.bindingStage = 'failed'; r.errorCode = 'HOST_AUTHORITY_RETIRED'; r.dispatchCapture = null; r.pumpCapture = null;
+      try { r.core?.invalidate?.(invalidError); } catch { /* listener isolation */ }
+    }
+  }
+  function assertHostAuthority() {
+    if (invalidError) throw invalidError;
+    try { runtimeAuthority(); } catch (error) { invalidate(error); throw error; }
+  }
+  function assertBusinessAuthority() {
+    assertHostAuthority();
+    if (opts.assertAuthority !== undefined) {
+      const value = opts.assertAuthority();
+      if (value === false || value && typeof value.then === 'function') fail('HOST_AUTHORITY_RETIRED');
+    }
+    assertHostAuthority();
+  }
+  function healthy() { try { assertHostAuthority(); return true; } catch { return false; } }
+  const track = (set, work) => trackWork(set, async () => {
+    assertHostAuthority();
+    try { const value = await work(); assertHostAuthority(); return value; }
+    catch (error) { assertHostAuthority(); throw error; }
+  });
   const isOwner = () => owners?.get(PROCESS_KEY) === owner && !!lease;
   function now() { const n = clock(); if (!integer(n) || n < lastTime) fail('HOST_CLOCK_INVALID'); lastTime = n; return n; }
-  function assertOwner() { if (!isOwner()) fail('HOST_OWNER_RETIRED'); }
+  function assertOwner() { assertHostAuthority(); if (!isOwner()) fail('HOST_OWNER_RETIRED'); }
   function live(agent, session, id) { return !!agent && agent.id === id && agent.session === session && session?.id === id
     && ctx.agents?.get(id) === agent && ctx.sessions?.get(id) === session; }
-  function isLive(r) { try { return !closed && !poisoned && !r.retired && current === r && isOwner() && live(r.agent, r.session, r.record.sessionId); } catch { return false; } }
-  function assertLive(r) { if (!isLive(r)) fail('HOST_BINDING_RETIRED'); }
+  function isLive(r) { try { assertBusinessAuthority(); return !closed && !poisoned && !r.retired && !r.authorityRevoked && current === r && isOwner() && live(r.agent, r.session, r.record.sessionId); } catch { return false; } }
+  function assertLive(r) { assertBusinessAuthority(); if (!isLive(r)) fail('HOST_BINDING_RETIRED'); }
   function authorize(assert) { if (typeof assert !== 'function') fail('HOST_NOT_AUTHORIZED'); let value; try { value = assert(); } catch { fail('HOST_NOT_AUTHORIZED'); }
     if (value === false || value && typeof value.then === 'function') fail('HOST_NOT_AUTHORIZED'); }
   function assertBind(auth) {
+    assertBusinessAuthority();
     if (closed || poisoned) fail('HOST_NOT_READY'); authorize(auth.assert);
     if (!live(auth.agent, auth.session, auth.sessionId)) fail('HOST_CALLER_NOT_LIVE');
     if (auth.expiresAt !== undefined && now() >= auth.expiresAt) fail('HOST_BIND_EXPIRED');
     if (auth.signal?.aborted) { auth.cancelError ??= failure('HOST_BIND_CANCELLED'); throw auth.cancelError; }
   }
-  function persist() { assertOwner(); try { io.write(bookFile, book); } catch { fail('HOST_STATE_IO'); } }
+  function readBook(file, proof) {
+    const stored = io.read(file, proof);
+    assertHostAuthority();
+    if (stored === null) return null;
+    const raw = exact(stored, ['schema', 'kind', 'blocked', 'records', 'revisionTail', 'resumeIntent'],
+      ['schema', 'kind', 'blocked', 'records'], 'HOST_STATE_INVALID');
+    if (![1, 2, 3].includes(raw.schema) || raw.kind !== 'agent-host-v1' || typeof raw.blocked !== 'boolean'
+      || !Array.isArray(raw.records) || raw.records.length > 128
+      || raw.schema === 1 && Object.hasOwn(raw, 'revisionTail')
+      || raw.schema !== 1 && !integer(raw.revisionTail)
+      || raw.schema !== 3 && Object.hasOwn(raw, 'resumeIntent')
+      || raw.schema === 3 && !Object.hasOwn(raw, 'resumeIntent')) fail('HOST_STATE_INVALID');
+    const ids = new Set(), revisions = new Set(); let maximumRevision = 0;
+    for (const candidate of raw.records) {
+      const r = exact(candidate, RECORD_KEYS, undefined, 'HOST_STATE_INVALID');
+      if (!UUID.test(r.operationId) || !UUID.test(r.bindingId) || !SESSION.test(r.sessionId) || !TOKEN.test(r.localTargetToken)
+        || !Number.isSafeInteger(r.revision) || r.revision < 1 || !integer(r.createdAt) || !integer(r.updatedAt)
+        || !integer(r.expiresAt) || r.expiresAt !== r.createdAt + 120000 || r.updatedAt < r.createdAt
+        || !['preparing', 'committed', 'retired', 'failed'].includes(r.state)
+        || !(r.errorCode === null || /^HOST_[A-Z_]+$/.test(r.errorCode)) || ids.has(r.operationId)
+        || revisions.has(r.revision)) fail('HOST_STATE_INVALID');
+      ids.add(r.operationId); revisions.add(r.revision); maximumRevision = Math.max(maximumRevision, r.revision);
+    }
+    if (raw.schema !== 1 && raw.revisionTail < maximumRevision) fail('HOST_STATE_INVALID');
+    return { ...structuredClone(raw), schema: raw.schema === 1 ? 2 : raw.schema,
+      revisionTail: raw.schema === 1 ? maximumRevision : raw.revisionTail };
+  }
+  function assertSettledBook(value) {
+    if (value?.blocked || value?.records.some(r => r.state === 'preparing')) fail('HOST_UNCERTAIN_BINDING');
+  }
+  function readCurrentBook() {
+    const held = isOwner() && loaded && bookFile === currentBookFile;
+    const value = held ? book : readBook(currentBookFile);
+    if (value !== null && value.schema !== 2) fail('HOST_STATE_INVALID');
+    if (!held) assertSettledBook(value);
+    return value;
+  }
+  function hasCurrentBindingBook() {
+    assertBusinessAuthority();
+    return readCurrentBook() !== null;
+  }
+  function assertSavedIntent(value, grant) {
+    const intent = value.resumeIntent;
+    const rows = value.records.filter(row => row.sessionId === grant.originalSessionId
+      && row.bindingId === grant.originalHostBindingId && row.revision === grant.original.hostRevision);
+    const row = rows[0];
+    if (rows.length !== 1 || row.state !== 'committed' || intent?.schema !== 1 || intent.kind !== 'agent-host-resume-v1'
+      || intent.phase !== 'armed' || intent.directory !== directory || intent.sessionId !== row.sessionId
+      || intent.operationId !== row.operationId || intent.bindingId !== row.bindingId || intent.revision !== row.revision
+      || intent.localTargetToken !== row.localTargetToken || intent.cursor?.schema !== 1
+      || intent.cursor.bindingId !== row.bindingId || intent.cursor.bindingRevision !== row.revision
+      || !integer(intent.cursor.cursor) || intent.resources?.rootId !== grant.rootId) fail('HOST_EXISTING_BINDING_RECORD');
+    const originalScope = validateAgentMessageScope(intent.scope);
+    if (originalScope.localTargetToken !== row.localTargetToken
+      || SCOPE_KEYS.slice(2, 4).some(key => originalScope[key] !== grant.scope[key])) fail('HOST_EXISTING_BINDING_RECORD');
+  }
+  async function assertFreshBindAllowed(input, assertAuthorized) {
+    const args = exact(input, ['sessionId', 'operationId']);
+    if (!SESSION.test(args.sessionId) || !UUID.test(args.operationId)) fail('HOST_INPUT_INVALID');
+    const agent = ctx.agents?.get(args.sessionId), session = agent?.session;
+    const auth = { sessionId: args.sessionId, agent, session, assert: assertAuthorized };
+    assertBind(auth);
+    const selected = readCurrentBook();
+    let source = selected ?? (loaded && bookFile === originalBookFile ? book : readBook(originalBookFile));
+    if (!isOwner()) assertSettledBook(source);
+    if (!loaded && source) { book = source; bookFile = selected ? currentBookFile : originalBookFile; loaded = true; }
+    const queued = operations.get(args.operationId), previous = source?.records.find(r => r.operationId === args.operationId);
+    if (queued && (queued.sessionId !== args.sessionId || queued.agent !== agent || queued.session !== session)
+      || previous && previous.sessionId !== args.sessionId) fail('HOST_OPERATION_CONFLICT');
+    if (queued || previous) return Object.freeze({ fresh: false });
+    if ((source?.records.length ?? 0) >= 128) fail('HOST_BINDING_CAPACITY');
+    if ((source?.revisionTail ?? 0) >= Number.MAX_SAFE_INTEGER) fail('HOST_REVISION_EXHAUSTED');
+    if (!selected && source?.schema === 3 && source.resumeIntent !== null) {
+      if (!runtime?.snapshot().existingBindingRecorded) fail('HOST_UNCERTAIN_BINDING');
+      const observed = await runtime.inspectExistingBinding();
+      assertBind(auth);
+      const grant = normalizeChannelRenewalGrant(observed.grant);
+      if (grant.rootId !== observed.rootId || !grant.resources?.host || !grant.resources?.session
+        || ['intent', 'activating'].includes(grant.phase)) fail('HOST_EXISTING_BINDING_RECORD');
+      source = readBook(originalBookFile, { sha256: grant.original.fourSourceHashes.hostBook });
+      if (source?.schema !== 3 || source.resumeIntent === null) fail('HOST_EXISTING_BINDING_RECORD');
+      assertSettledBook(source); assertSavedIntent(source, grant);
+      freshSource = { sha256: grant.original.fourSourceHashes.hostBook };
+    }
+    assertBind(auth);
+    return Object.freeze({ fresh: true });
+  }
+  function selectWritableBook() {
+    const selected = readCurrentBook();
+    if (selected !== null) { bookFile = currentBookFile; book = selected; loaded = true; existingOwnerOnly = false; return; }
+    if (freshSource) {
+      const historical = readBook(originalBookFile, freshSource);
+      assertSettledBook(historical);
+      if (historical?.schema !== 3 || historical.resumeIntent === null) fail('HOST_EXISTING_BINDING_RECORD');
+      bookFile = currentBookFile;
+      book = { schema: 2, kind: historical.kind, blocked: false, records: historical.records, revisionTail: historical.revisionTail };
+      loaded = true; existingOwnerOnly = false;
+    }
+  }
+  function persist() {
+    assertOwner();
+    if (bookFile === originalBookFile && book.schema === 3 && book.resumeIntent !== null) fail('HOST_EXISTING_BINDING_RECORD');
+    try { io.write(bookFile, book); } catch { assertHostAuthority(); fail('HOST_STATE_IO'); }
+    assertHostAuthority();
+  }
   function markFailedOwner(op) {
     // Only an operation that actually claimed the registry/lease or attempted
     // its preparing write can own this retained resource failure.
     op.resourceErrorCode = 'HOST_DRAIN_FAILED'; failedOwnerOperation = op;
   }
-  function acquire(op) {
-    if (isOwner()) return;
+  async function acquire(op, auth, existingGrant) {
+    if (!existingGrant) selectWritableBook();
+    const held = isOwner();
+    if (held && loaded) {
+      if (book.schema === 3 && book.resumeIntent !== null && !existingGrant) fail('HOST_UNCERTAIN_BINDING');
+      return;
+    }
     owners ??= processOwnerRegistry();
-    if (owners.has(PROCESS_KEY)) fail('HOST_OWNER_LOCKED'); owners.set(PROCESS_KEY, owner);
+    if (!held) {
+      if (owners.has(PROCESS_KEY)) fail('HOST_OWNER_LOCKED'); owners.set(PROCESS_KEY, owner);
+    }
+    let retiredAfterAcquire = false;
     try {
-      io.ensureDirectory(directory);
-      lease = io.acquire(path.join(directory, 'agent-host-owner.lock'), { schema: 1, kind: 'agent-host-v1', nonce: io.uuid() });
-      const stored = io.read(bookFile);
-      if (stored !== null) {
-        const raw = exact(stored, ['schema', 'kind', 'blocked', 'records', 'revisionTail'],
-          ['schema', 'kind', 'blocked', 'records'], 'HOST_STATE_INVALID');
-        if (![1, 2].includes(raw.schema) || raw.kind !== 'agent-host-v1' || typeof raw.blocked !== 'boolean'
-          || !Array.isArray(raw.records) || raw.records.length > 128
-          || raw.schema === 1 && Object.hasOwn(raw, 'revisionTail')
-          || raw.schema === 2 && !integer(raw.revisionTail)) fail('HOST_STATE_INVALID');
-        const ids = new Set(), revisions = new Set(); let maximumRevision = 0;
-        for (const candidate of raw.records) {
-          const r = exact(candidate, RECORD_KEYS, undefined, 'HOST_STATE_INVALID');
-          if (!UUID.test(r.operationId) || !UUID.test(r.bindingId) || !SESSION.test(r.sessionId) || !TOKEN.test(r.localTargetToken)
-            || !Number.isSafeInteger(r.revision) || r.revision < 1 || !integer(r.createdAt) || !integer(r.updatedAt)
-            || !integer(r.expiresAt) || r.expiresAt !== r.createdAt + 120000 || r.updatedAt < r.createdAt
-            || !['preparing', 'committed', 'retired', 'failed'].includes(r.state)
-            || !(r.errorCode === null || /^HOST_[A-Z_]+$/.test(r.errorCode)) || ids.has(r.operationId)
-            || revisions.has(r.revision)) fail('HOST_STATE_INVALID');
-          ids.add(r.operationId); revisions.add(r.revision); maximumRevision = Math.max(maximumRevision, r.revision);
-        }
-        if (raw.schema === 2 && raw.revisionTail < maximumRevision) fail('HOST_STATE_INVALID');
-        // Legacy rows stay byte-for-byte equivalent as data. Migration is only
-        // persisted with the next real mutation, never by a history lookup.
-        book = { ...structuredClone(raw), schema: 2, revisionTail: raw.schema === 1 ? maximumRevision : raw.revisionTail };
+      if (!held) {
+        assertBind(auth); io.ensureDirectory(directory); assertBind(auth);
+        lease = await io.acquire(path.join(directory, 'agent-host-owner.lock'), { schema: 1, kind: 'agent-host-v1', nonce: io.uuid() });
+        assertHostAuthority();
       }
+      assertOwner();
+      try { assertBind(auth); } catch (error) { retiredAfterAcquire = true; throw error; }
+      const sourceFile = existingGrant ? originalBookFile : bookFile;
+      const stored = readBook(sourceFile, existingGrant ? { sha256: existingGrant.original.fourSourceHashes.hostBook } : undefined);
+      if (stored !== null) book = stored;
       loaded = true;
-      if (book.blocked || book.records.some(r => r.state === 'preparing')) fail('HOST_UNCERTAIN_BINDING');
+      assertSettledBook(book);
+      if (book.schema === 3 && book.resumeIntent !== null) {
+        if (!existingGrant) fail('HOST_UNCERTAIN_BINDING');
+        assertSavedIntent(book, existingGrant);
+      }
     } catch (error) {
+      assertHostAuthority();
+      // A confirmed owner claim with a retired caller is still held and joined
+      // by disposal; it is not evidence of a failed owner or a corrupt book.
+      if (retiredAfterAcquire) throw error;
       poisoned = true;
       const rootCause = op.failures.capture(error, { stage: 'host-owner', origin: 'host', lifecycle: 'bind' });
       markFailedOwner(op);
@@ -187,18 +331,19 @@ export function createAgentHostBinding(input, seams = {}) {
   function emptyContext() { return Object.freeze({ scope: null, localReady: false, peerReady: false, authorityVersion }); }
   function getContext(snapshot, allowRetire = true) {
     const r = current;
-    if (!r || r.retired || closed || poisoned) return emptyContext();
+    if (!healthy() || !r || r.retired || r.authorityRevoked || closed || poisoned) return emptyContext();
     if (!isLive(r)) { if (allowRetire) void retire(r, 'HOST_AGENT_RETIRED'); return emptyContext(); }
     r.observedLocalReady = false; r.observedPeerReady = null;
     try {
-      const state = snapshot ?? transport.snapshot();
+      const state = snapshot ?? transport.snapshot(); assertHostAuthority();
       if (!integer(state?.authorityVersion)) fail('HOST_TRANSPORT_STATE_INVALID');
       r.observedLocalReady = state.localReady === true;
       r.observedPeerReady = typeof state.peerReady === 'boolean' ? state.peerReady : null;
       if (r.transportVersion !== state.authorityVersion) { r.transportVersion = state.authorityVersion; authorityVersion++; }
       if (!r.committed || !r.initialized || !r.toolsReady || state.localReady !== true || state.peerReady !== true || state.ready !== true) return emptyContext();
-      const scope = validateAgentMessageScope(transport.currentScope());
-      if (scope.localTargetToken !== r.record.localTargetToken) return emptyContext();
+      const scope = validateAgentMessageScope(transport.currentScope()); assertHostAuthority();
+      if (scope.localTargetToken !== r.record.localTargetToken
+        || r.existingGrant && (!r.existingConfirmed || !sameScope(scope, r.existingGrant.scope))) return emptyContext();
       // Scope retirement fences queued AND running work. Delivery TTL is not
       // business cancellation: it is checked only before first model admission.
       for (const admission of r.admissions.values()) if (!sameScope(admission.scope, scope)) {
@@ -303,7 +448,7 @@ export function createAgentHostBinding(input, seams = {}) {
     let stage = record.state === 'failed' ? 'failed' : 'retired';
     if (r?.record === record && r.binding.sessionId === record.sessionId && r.binding.revision === record.revision
       && op?.record === record && op.sessionId === record.sessionId) {
-      if (record.state === 'failed' || r.errorCode === 'HOST_DRAIN_FAILED') stage = 'failed';
+      if (!r.existingResource && record.state === 'failed' || r.errorCode === 'HOST_DRAIN_FAILED') stage = 'failed';
       else if (!isLive(r)) stage = 'retired';
       else if (r.errorCode) stage = 'failed';
       else if (['ready', 'waiting-peer'].includes(r.bindingStage)) {
@@ -335,10 +480,12 @@ export function createAgentHostBinding(input, seams = {}) {
   function publicOperation(record, extra = {}, caller = null) {
     const active = current?.record === record && isLive(current) && current.committed;
     const context = active ? getContext(undefined, false) : emptyContext();
+    const existing = current?.record === record && current.existingResource;
     return Object.freeze({ protocol: 'operation-v1', operationId: record.operationId,
-      status: record.state === 'committed' ? 'confirmed' : record.state === 'preparing' ? 'pending' : record.state === 'retired' ? 'superseded' : 'failed',
-      phase: record.state === 'preparing' ? 'committing' : 'settled', dispatchReady: active && context.localReady && context.peerReady,
-      changed: true, waitCancelled: false, errorCode: record.errorCode, updatedAt: record.updatedAt, expiresAt: record.expiresAt,
+      status: existing ? active && current.existingConfirmed ? 'confirmed' : current.retired ? 'superseded' : 'pending'
+        : record.state === 'committed' ? 'confirmed' : record.state === 'preparing' ? 'pending' : record.state === 'retired' ? 'superseded' : 'failed',
+      phase: existing ? !active && !current.retired ? 'committing' : 'settled' : record.state === 'preparing' ? 'committing' : 'settled', dispatchReady: active && context.localReady && context.peerReady,
+      changed: true, waitCancelled: false, errorCode: existing ? current.errorCode : record.errorCode, updatedAt: record.updatedAt, expiresAt: record.expiresAt,
       agentOnly: true, localReady: active && current.initialized, ...stageMetadata(record, context), ...operationDiagnostics(record, caller), ...extra });
   }
   function lookupOperation(operationId, sessionId) {
@@ -349,6 +496,8 @@ export function createAgentHostBinding(input, seams = {}) {
     const conflict = owners.some(ownerId => ownerId !== owners[0]);
     if (sessionId !== undefined && (conflict || owners.some(ownerId => ownerId !== sessionId))) return null;
     if (conflict) fail('HOST_OPERATION_CONFLICT');
+    // An existing-grant projection belongs to the live resource, never the old book row.
+    if (current?.existingResource && current.record === mapped && current.operation === operation) return mapped;
     if (loaded) return durable ?? mapped;
     // Observe only this settled, failed invocation if acquisition never loaded
     // the book. This neither adopts a durable record nor resumes any binding.
@@ -387,7 +536,7 @@ export function createAgentHostBinding(input, seams = {}) {
     const context = r ? getContext(undefined, false) : emptyContext();
     const diagnostics = r ? operationDiagnostics(r.record) : { rootCause: failedOwner?.failures.snapshot() ?? null,
       resourceErrorCode: failedOwner?.resourceErrorCode ?? null };
-    return Object.freeze({ agentOnly: true, phase: poisoned ? 'drain-failed' : closed ? 'closed' : r?.retired ? 'retired' : r?.committed ? 'bound' : r ? 'binding' : 'unbound',
+    return Object.freeze({ agentOnly: true, phase: invalidError || poisoned ? 'drain-failed' : closed ? 'closed' : r?.retired ? 'retired' : r?.committed ? 'bound' : r ? 'binding' : 'unbound',
       bound: !!r && !r.retired && isLive(r) && r.committed, sessionId: r?.record.sessionId ?? failedOwner?.sessionId ?? null,
       operationId: r?.record.operationId ?? failedOwner?.operationId ?? null,
       localReady: !!r && !r.retired && isLive(r) && r.initialized && r.toolsReady,
@@ -471,12 +620,12 @@ export function createAgentHostBinding(input, seams = {}) {
   async function completeLocalBatch(r, args, before) {
     const batch = await r.core.readBatch(args); check(r, before);
     const ids = batchMessageIds(batch);
-    const value = await r.core.complete(args);
+    const value = await r.core.complete(args); assertHostAuthority();
     if (value?.completed !== true) { check(r, before); return value; }
     // Core has durably deleted this accepted batch. Everything below is a
     // separate, non-replayable receipt effect; no later fence/error may pretend
     // that the local completion failed and thereby invite a second completion.
-    for (const item of batch.messages) r.admissions.delete(item.untrustedPeerMessage.id);
+    for (const item of batch.messages) { r.admissions.delete(item.untrustedPeerMessage.id); r.restoredMessageIds?.delete(item.untrustedPeerMessage.id); }
     r.dispatchBatchIds = null;
     let receipt = receiptMetadata('unavailable', ids?.length ?? 0, { errorCode: 'HOST_RECEIPT_UNAVAILABLE' }), attempted = false;
     try {
@@ -489,6 +638,7 @@ export function createAgentHostBinding(input, seams = {}) {
         check(r, before);
       }
     } catch (error) {
+      assertHostAuthority();
       const code = toolErrorCode(error);
       let retired = false; try { check(r, before); } catch { retired = true; }
       receipt = receiptMetadata(attempted ? 'uncertain' : 'skipped', ids?.length ?? 0, {
@@ -585,7 +735,10 @@ export function createAgentHostBinding(input, seams = {}) {
       return defineTool({ ...definition, execute(args, exec) {
         let copy, before;
         try { before = observing ? captureBindingStatus(r, exec) : captureTool(r, definition.name !== 'dualtransfer_agent_status', exec); copy = copyToolArgs(args, definition, boundTool); }
-        catch (error) { return Promise.reject(failure(errorCode(error, 'HOST_INPUT_INVALID'))); }
+        catch (error) {
+          try { assertHostAuthority(); } catch (authorityError) { return Promise.reject(authorityError); }
+          return Promise.reject(failure(errorCode(error, 'HOST_INPUT_INVALID')));
+        }
         return track(r.toolCalls, async () => {
           verify(r, before);
           try {
@@ -602,12 +755,13 @@ export function createAgentHostBinding(input, seams = {}) {
             }
             return value;
           } catch (error) { verify(r, before); throw error; }
-        }).catch(error => { throw failure(toolErrorCode(error)); });
+        }).catch(error => { assertHostAuthority(); throw failure(toolErrorCode(error)); });
       } });
     });
   }
   function installTools(r) {
-    const definitions = toolDefinitions(r); let started = false, failed = false, finishEffect;
+    assertLive(r);
+    const definitions = toolDefinitions(r); assertLive(r); let started = false, failed = false, finishEffect;
     r.effectDone = new Promise(resolve => { finishEffect = resolve; });
     const dispose = r.agent.ctx.effect(function* () {
       started = true; r.effectStarted = true;
@@ -617,7 +771,7 @@ export function createAgentHostBinding(input, seams = {}) {
         for (const definition of definitions) {
           assertLive(r); const raw = r.agent.ctx.tools.register(definition);
           if (typeof raw !== 'function') fail('HOST_TOOL_REGISTRATION_FAILED');
-          const owned = onceDisposer(raw); r.toolDisposers.push(owned); yield owned;
+          const owned = onceDisposer(() => { assertHostAuthority(); return raw(); }); r.toolDisposers.push(owned); yield owned;
         }
         r.toolsReady = true;
       } catch { failed = true; }
@@ -629,71 +783,105 @@ export function createAgentHostBinding(input, seams = {}) {
       };
     }, 'dualtransfer-agent-only-bound-tools');
     if (typeof dispose !== 'function') fail('HOST_TOOL_REGISTRATION_FAILED');
-    r.effectDisposer = onceDisposer(dispose);
+    r.effectDisposer = onceDisposer(() => { assertHostAuthority(); return dispose(); });
     if (!started || failed || !r.toolsReady) fail('HOST_TOOL_REGISTRATION_FAILED');
   }
   function retire(r, reason = 'HOST_BINDING_RETIRED', fromEffect = false) {
+    try { assertHostAuthority(); } catch (error) { const blocked = Promise.reject(error); blocked.catch(() => {}); return blocked; }
     if (!r) return Promise.resolve(); if (r.retirePromise) return r.retirePromise;
-    let barrier;
-    try { barrier = beginRuntimeBarrier(runtime, 'host-retire'); }
-    catch (error) {
-      const rootCause = r.failures.capture(error, { stage: 'host-retire', origin: 'host', lifecycle: 'stop' });
-      poisoned = true; book.blocked = true; r.errorCode = 'HOST_DRAIN_FAILED'; r.resourceErrorCode = 'HOST_DRAIN_FAILED';
-      failRuntimeBarrier(runtime, null, error, 'host-retire');
-      r.resourcesPromise = r.retirePromise = Promise.reject(brandAgentFailure(failure('HOST_DRAIN_FAILED'), { rootCause }));
-      r.retirePromise.catch(() => {}); return r.retirePromise;
-    }
-    let resolve, reject, drained, drainFailed;
+    let barrier, resolve, reject, drained, drainFailed;
+    // Reserve both join capabilities before the asynchronous write-ahead barrier
+    // or any reentrant Agent effect can observe this retirement.
     r.resourcesPromise = new Promise((yes, no) => { drained = yes; drainFailed = no; }); r.resourcesPromise.catch(() => {});
     r.retirePromise = new Promise((yes, no) => { resolve = yes; reject = no; }); r.retirePromise.catch(() => {});
     r.retired = true; r.initialized = false; r.toolsReady = false; r.localReadinessPublished = false; r.bindingStage = 'retired';
-    r.errorCode = reason; authorityVersion++; r.abort.abort();
-    const starts = [];
-    try { r.unsubscribe?.(); } catch (error) { starts.push(Promise.reject(error)); }
-    try { r.baseDispatcher?.close(); } catch (error) { starts.push(Promise.reject(error)); }
-    try { starts.push(r.reader?.close()); } catch (error) { starts.push(Promise.reject(error)); }
-    try { starts.push(transport.setTargetReadiness({ ready: false, localTargetToken: null }, () => { assertOwner(); return true; })); } catch (error) { starts.push(Promise.reject(error)); }
-    // resourcesPromise still excludes its own effect wrapper, exactly as before.
-    let effectDrain = Promise.resolve();
-    if (!fromEffect && r.effectDisposer) { try { effectDrain = r.effectDisposer(); } catch (error) { effectDrain = Promise.reject(error); } }
-    effectDrain = Promise.resolve(effectDrain); effectDrain.catch(() => {});
-    const startedDrains = settled(starts); startedDrains.catch(() => {});
-    const resources = (async () => {
-      await r.bootstrapDone;
-      let failed = false;
-      await startedDrains.catch(error => { failed = true; r.failures.capture(error, { stage: 'host-retire', origin: 'host', lifecycle: 'stop' }); });
-      if (r.tickPromise) await r.tickPromise.catch(() => {});
-      while (r.nativeCalls.size || r.toolCalls.size || r.modelCalls.size) await Promise.allSettled([...r.nativeCalls, ...r.toolCalls, ...r.modelCalls]);
-      await settled(r.toolDisposers.map(dispose => dispose())).catch(error => {
-        failed = true; r.failures.capture(error, { stage: 'host-retire', origin: 'host', lifecycle: 'stop' });
-      });
-      try { if (typeof provider.drain === 'function') await provider.drain(); else await provider.flush(); }
-      catch (error) { failed = true; r.failures.capture(error, { stage: 'provider-drain', origin: 'provider', lifecycle: 'stop' }); }
-      if (failed) fail('HOST_DRAIN_FAILED');
-      await r.core?.close();
-      if (r.record.state === 'committed' || r.record.state === 'preparing') r.record.state = 'retired';
-      r.record.updatedAt = Math.max(lastTime, r.record.updatedAt); persist();
-    })();
-    resources.then(drained, drainFailed);
-    const cleanup = (async () => {
-      await r.resourcesPromise; await effectDrain;
-      if (r.effectStarted) await r.effectDone;
-    })();
-    const rejected = error => {
+    r.errorCode = reason; authorityVersion++;
+    retirements.add(r.retirePromise);
+    const cleanup = Promise.resolve().then(async () => {
+      assertHostAuthority(); barrier = await beginRuntimeBarrierAsync(runtime, 'host-retire'); assertOwner();
+      r.abort.abort();
+      const starts = [];
+      try { assertHostAuthority(); r.unsubscribe?.(); } catch (error) { starts.push(Promise.reject(error)); }
+      try { assertHostAuthority(); r.baseDispatcher?.close(); } catch (error) { starts.push(Promise.reject(error)); }
+      try { assertHostAuthority(); starts.push(r.reader?.close()); } catch (error) { starts.push(Promise.reject(error)); }
+      try { assertHostAuthority(); starts.push(transport.setTargetReadiness({ ready: false, localTargetToken: null }, () => { assertOwner(); return true; })); } catch (error) { starts.push(Promise.reject(error)); }
+      // resourcesPromise still excludes its own effect wrapper, exactly as before.
+      let effectDrain = Promise.resolve();
+      if (!fromEffect && r.effectDisposer) { try { assertHostAuthority(); effectDrain = r.effectDisposer(); } catch (error) { effectDrain = Promise.reject(error); } }
+      effectDrain = Promise.resolve(effectDrain); effectDrain.catch(() => {});
+      const startedDrains = settled(starts); startedDrains.catch(() => {});
+      const resources = (async () => {
+        await r.bootstrapDone; assertHostAuthority();
+        let failed = false;
+        await startedDrains.catch(error => { failed = true; r.failures.capture(error, { stage: 'host-retire', origin: 'host', lifecycle: 'stop' }); }); assertHostAuthority();
+        if (r.tickPromise) { await r.tickPromise.catch(() => {}); assertHostAuthority(); }
+        while (r.nativeCalls.size || r.toolCalls.size || r.modelCalls.size) { await Promise.allSettled([...r.nativeCalls, ...r.toolCalls, ...r.modelCalls]); assertHostAuthority(); }
+        await settled(r.toolDisposers.map(dispose => Promise.resolve().then(() => { assertHostAuthority(); return dispose(); }))).catch(error => {
+          failed = true; r.failures.capture(error, { stage: 'host-retire', origin: 'host', lifecycle: 'stop' });
+        }); assertHostAuthority();
+        try { if (typeof provider.drain === 'function') await provider.drain(); else await provider.flush(); assertHostAuthority(); }
+        catch (error) { assertHostAuthority(); failed = true; r.failures.capture(error, { stage: 'provider-drain', origin: 'provider', lifecycle: 'stop' }); }
+        if (failed) fail('HOST_DRAIN_FAILED');
+        await r.core?.close(); assertHostAuthority();
+        if (!r.existingResource) {
+          if (r.record.state === 'committed' || r.record.state === 'preparing') r.record.state = 'retired';
+          r.record.updatedAt = Math.max(lastTime, r.record.updatedAt); persist();
+        }
+      })();
+      resources.then(drained, drainFailed);
+      await r.resourcesPromise; assertHostAuthority(); await effectDrain; assertHostAuthority();
+      if (r.effectStarted) { await r.effectDone; assertHostAuthority(); }
+      await barrier?.complete(); assertHostAuthority();
+    });
+    const rejected = async error => {
+      try { assertHostAuthority(); } catch (authorityError) { drainFailed(authorityError); reject(authorityError); return; }
       const rootCause = r.failures.capture(error, { stage: 'host-retire', origin: 'host', lifecycle: 'stop' });
-      failRuntimeBarrier(runtime, barrier, error, 'host-retire');
-      poisoned = true; r.errorCode = 'HOST_DRAIN_FAILED'; r.resourceErrorCode = 'HOST_DRAIN_FAILED'; book.blocked = true;
-      try { persist(); } catch { /* Unknown persistence never releases either owner. */ }
+      poisoned = true; r.errorCode = 'HOST_DRAIN_FAILED'; r.resourceErrorCode = 'HOST_DRAIN_FAILED';
+      if (!r.existingResource) book.blocked = true;
+      drainFailed(error);
+      await failRuntimeBarrierAsync(runtime, barrier, error, 'host-retire');
+      try { if (!r.existingResource) persist(); } catch { /* Unknown persistence never releases either owner. */ }
       reject(brandAgentFailure(failure('HOST_DRAIN_FAILED'), { rootCause, resourceErrorCode: 'HOST_DRAIN_FAILED' }));
     };
-    retirements.add(r.retirePromise);
-    cleanup.then(() => { try { barrier?.complete(); resolve(); } catch (error) { rejected(error); } }, rejected)
-      .finally(() => retirements.delete(r.retirePromise));
+    cleanup.then(resolve, rejected).finally(() => retirements.delete(r.retirePromise));
     return r.retirePromise;
+  }
+  function createBindingReader(r, cursorFile, assertReaderBind, initial) {
+    const record = r.record;
+    return (deps.createReader ?? createTransportReader)({ binding: { bindingId: record.bindingId, bindingRevision: record.revision }, initial,
+      core: { ingest: messages => track(r.modelCalls, async () => {
+        const before = r.pumpCapture; if (!before) fail('HOST_AUTHORITY_RETIRED'); check(r, before);
+        const admissions = freshMessages(messages, before);
+        for (const item of admissions) if (!r.admissions.has(item.id)) r.admissions.set(item.id, item);
+        const ids = new Set(admissions.map(item => item.id)), business = messages.filter(message => ids.has(message.id));
+        // The frozen Reader still validates/persists the full real page and
+        // original next/globalTail, even when this filtered list is empty.
+        const result = business.length ? await r.core.ingest(business) : { added: 0, duplicate: 0, ignored: messages.length };
+        check(r, before); return result;
+      }) },
+      readPage: async args => {
+        assertLive(r); const bootstrap = !r.committed, before = bootstrap ? null : r.pumpCapture;
+        if (bootstrap) assertReaderBind(); else { if (!before) fail('HOST_AUTHORITY_RETIRED'); check(r, before); }
+        let page;
+        try { page = await provider.readPage(args, { signal: r.abort.signal }); }
+        catch (error) {
+          assertHostAuthority();
+          const leaf = getAgentNodeProviderErrorCode(error);
+          if (!bootstrap) r.readRejected = leaf === null || leaf === 'AGENT_PROVIDER_OPERATION_FAILED';
+          throw error;
+        }
+        if (bootstrap) { assertReaderBind(); assertLive(r); } else { check(r, before); freshMessages(page.messages, before); }
+        return page;
+      },
+      persistCursor: cursor => {
+        assertLive(r); if (!r.committed) assertReaderBind(); else { if (!r.pumpCapture) fail('HOST_AUTHORITY_RETIRED'); check(r, r.pumpCapture); }
+        try { io.write(cursorFile, cursor); } catch { assertHostAuthority(); fail('HOST_STATE_IO'); }
+        assertLive(r); if (!r.committed) assertReaderBind(); else check(r, r.pumpCapture);
+      } });
   }
   async function perform(op, auth) {
     setBindingStage(op, 'acquiring-owner');
-    assertBind(auth); acquire(op); assertBind(auth);
+    assertBind(auth); await acquire(op, auth); assertBind(auth); assertOwner();
     if (!loaded) fail('HOST_STATE_INVALID');
     const saved = book.records.find(r => r.operationId === op.operationId);
     if (saved) {
@@ -712,14 +900,24 @@ export function createAgentHostBinding(input, seams = {}) {
     const record = { operationId: op.operationId, sessionId: auth.sessionId, bindingId: io.uuid(), revision: book.revisionTail + 1,
       localTargetToken: io.token(), createdAt: time, updatedAt: time, expiresAt: time + 120000, state: 'preparing', errorCode: null };
     if (!UUID.test(record.bindingId) || !TOKEN.test(record.localTargetToken)) fail('HOST_STATE_INVALID');
-    let bindingBarrier;
+    let bindingBarrier, retiredBeforePrepare = false;
     try {
-      bindingBarrier = beginRuntimeBarrier(runtime, 'host-bind'); op.record = record;
-      book.revisionTail = record.revision; book.records.push(record); persist();
+      bindingBarrier = await beginRuntimeBarrierAsync(runtime, 'host-bind');
+      try { assertBind(auth); } catch (error) { retiredBeforePrepare = true; throw error; }
+      assertOwner(); op.record = record;
+      existingOwnerOnly = false; book.revisionTail = record.revision; book.records.push(record); persist();
     }
     catch (error) {
+      assertHostAuthority();
+      if (retiredBeforePrepare) {
+        // No preparing row or resource effect began. Confirm this empty barrier
+        // before returning the original caller retirement, never a bind success.
+        try { await bindingBarrier?.complete(); assertHostAuthority(); }
+        catch (cleanup) { retiredBeforePrepare = false; error = cleanup; }
+        if (retiredBeforePrepare) throw error;
+      }
       const rootCause = op.failures.capture(error, { stage: 'host-bind', origin: 'host', lifecycle: 'bind' });
-      markFailedOwner(op); poisoned = true; failRuntimeBarrier(runtime, bindingBarrier, error, 'host-bind');
+      assertHostAuthority(); markFailedOwner(op); poisoned = true; await failRuntimeBarrierAsync(runtime, bindingBarrier, error, 'host-bind');
       throw brandAgentFailure(failure(errorCode(error, 'HOST_BIND_FAILED')), { rootCause, resourceErrorCode: op.resourceErrorCode });
     }
     const root = path.join(directory, 'binding-' + record.bindingId), cursorFile = path.join(root, 'cursor.json');
@@ -739,53 +937,26 @@ export function createAgentHostBinding(input, seams = {}) {
       r.unsubscribe = transport.subscribe(snapshot => { if (!r.retired) getContext(snapshot); });
       if (typeof r.unsubscribe !== 'function') fail('HOST_TRANSPORT_INVALID');
       setBindingStage(op, 'resolving-agent', r);
-      const target = await track(r.nativeCalls, () => ctx.sessionController.resolveAgent(record.sessionId)); assertBind(auth); assertLive(r);
+      const target = await track(r.nativeCalls, () => { assertBind(auth); assertLive(r); return ctx.sessionController.resolveAgent(record.sessionId); }); assertBind(auth); assertLive(r);
       if (!target || typeof target !== 'object' || 'error' in target || target.agent !== r.agent) fail('HOST_FORMAL_TARGET_INVALID');
       setBindingStage(op, 'persisting-session', r);
-      const persisted = await track(r.nativeCalls, () => ctx.sessions.flush(r.session)); assertBind(auth); assertLive(r);
+      const persisted = await track(r.nativeCalls, () => { assertBind(auth); assertLive(r); return ctx.sessions.flush(r.session); }); assertBind(auth); assertLive(r);
       if (persisted !== true) fail('HOST_SESSION_NOT_PERSISTED');
       if (runtime === undefined) io.ensureDirectory(root); assertBind(auth);
-      const dispatcher = wrapDispatcher(r);
+      const dispatcher = wrapDispatcher(r); assertBind(auth); assertLive(r);
       setBindingStage(op, 'opening-core', r);
       const coreDirectory = path.join(root, 'core');
       if (runtime !== undefined) await runtime.prepareDirectory(coreDirectory);
       assertBind(auth); assertLive(r);
       r.core = await (deps.openCore ?? (runtime === undefined ? openCore : openOwnedCore))({ directory: coreDirectory, binding: r.binding, dispatcher,
-        clock: now, isEnabled: () => dispatchEnabled(r), ...(runtime === undefined ? {} : { runtime }) });
+        clock: now, isEnabled: () => dispatchEnabled(r), assertAuthority: () => { assertLive(r); if (!r.committed) assertBind(auth); return true; }, ...(runtime === undefined ? {} : { runtime }) });
+      if (invalidError) { try { r.core?.invalidate?.(invalidError); } catch { /* preserve the returned resource */ } }
       assertBind(auth); assertLive(r);
       const assertReaderBind = () => {
         try { assertBind(auth); }
         catch (error) { if (error === auth.cancelError) r.bootstrapCancellation = error; throw error; }
       };
-      r.reader = (deps.createReader ?? createTransportReader)({ binding: { bindingId: record.bindingId, bindingRevision: record.revision }, initial: null,
-        core: { ingest: messages => track(r.modelCalls, async () => {
-          const before = r.pumpCapture; if (!before) fail('HOST_AUTHORITY_RETIRED'); check(r, before);
-          const admissions = freshMessages(messages, before);
-          for (const item of admissions) if (!r.admissions.has(item.id)) r.admissions.set(item.id, item);
-          const ids = new Set(admissions.map(item => item.id)), business = messages.filter(message => ids.has(message.id));
-          // The frozen Reader still validates/persists the full real page and
-          // original next/globalTail, even when this filtered list is empty.
-          const result = business.length ? await r.core.ingest(business) : { added: 0, duplicate: 0, ignored: messages.length };
-          check(r, before); return result;
-        }) },
-        readPage: async args => {
-          assertLive(r); const bootstrap = !r.committed, before = bootstrap ? null : r.pumpCapture;
-          if (bootstrap) assertReaderBind(); else { if (!before) fail('HOST_AUTHORITY_RETIRED'); check(r, before); }
-          let page;
-          try { page = await provider.readPage(args, { signal: r.abort.signal }); }
-          catch (error) {
-            const leaf = getAgentNodeProviderErrorCode(error);
-            if (!bootstrap) r.readRejected = leaf === null || leaf === 'AGENT_PROVIDER_OPERATION_FAILED';
-            throw error;
-          }
-          if (bootstrap) { assertReaderBind(); assertLive(r); } else { check(r, before); freshMessages(page.messages, before); }
-          return page;
-        },
-        persistCursor: cursor => {
-          assertLive(r); if (!r.committed) assertReaderBind(); else { if (!r.pumpCapture) fail('HOST_AUTHORITY_RETIRED'); check(r, r.pumpCapture); }
-          try { io.write(cursorFile, cursor); } catch { fail('HOST_STATE_IO'); }
-          assertLive(r); if (!r.committed) assertReaderBind(); else check(r, r.pumpCapture);
-        } });
+      r.reader = createBindingReader(r, cursorFile, assertReaderBind, null);
       setBindingStage(op, 'registering-tools', r); installTools(r); assertBind(auth);
       setBindingStage(op, 'initializing-reader', r);
       await r.reader.firstBind({ firstBind: true }); assertBind(auth); assertLive(r);
@@ -800,10 +971,11 @@ export function createAgentHostBinding(input, seams = {}) {
       // This is only a post-publish marker. The existing public projection's
       // one fresh context observation decides ready/waiting-peer/failed.
       setBindingStage(op, r.observedLocalReady && r.observedPeerReady === true ? 'ready' : 'waiting-peer', r);
-      bindingBarrier?.complete();
+      await bindingBarrier?.complete(); assertHostAuthority(); assertLive(r);
       let waitCancelled = false; try { authorize(auth.assert); } catch { waitCancelled = true; }
       return publicOperation(record, { waitCancelled });
     } catch (error) {
+      assertHostAuthority();
       // A private, explicitly aborted bind is not an authority/storage failure.
       // Finish our bootstrap before joining retirement (which itself awaits it).
       const readerCancelled = error instanceof ReaderError && ['READ_IO_FAILED', 'CURSOR_PERSIST_FAILED'].includes(error.code)
@@ -811,15 +983,16 @@ export function createAgentHostBinding(input, seams = {}) {
       if ((error === auth.cancelError || readerCancelled) && auth.signal?.aborted && isLive(r)) {
         finishBootstrap();
         try {
-          await retire(r, 'HOST_BIND_CANCELLED'); bindingBarrier?.complete();
+          await retire(r, 'HOST_BIND_CANCELLED'); assertHostAuthority(); await bindingBarrier?.complete(); assertHostAuthority();
           return publicOperation(record, { waitCancelled: true });
         } catch (cleanup) { error = cleanup; }
       }
+      assertHostAuthority();
       // Capture the real stage before publishing the generic terminal marker.
       const originalStage = ['resolving-agent', 'persisting-session', 'opening-core', 'registering-tools', 'initializing-reader',
         'committing-binding', 'publishing-readiness'].includes(op.bindingStage) ? op.bindingStage : 'host-bind';
       const rootCause = r.failures.capture(error, { stage: originalStage, origin: 'host', lifecycle: 'bind' });
-      failRuntimeBarrier(runtime, bindingBarrier, error, originalStage);
+      await failRuntimeBarrierAsync(runtime, bindingBarrier, error, originalStage); assertHostAuthority();
       setBindingStage(op, 'failed', r);
       r.errorCode = errorCode(error, 'HOST_BIND_FAILED');
       if (!r.committed) { try { assertBind(auth); } catch (authorizationError) { r.errorCode = errorCode(authorizationError, 'HOST_BIND_FAILED'); } }
@@ -828,9 +1001,46 @@ export function createAgentHostBinding(input, seams = {}) {
       void retire(r, r.errorCode); throw brandAgentFailure(failure(r.errorCode), { rootCause, resourceErrorCode: r.resourceErrorCode });
     } finally { finishBootstrap(); }
   }
+  function retrySettledBinding(op, auth) {
+    const result = () => operationResult(op.operationId, lookupOperation(op.operationId, auth.sessionId), { changed: false });
+    const r = current;
+    if (!r || r.operation !== op || !r.committed || !r.initialized || !r.toolsReady || !r.localReadinessPublished
+      || r.errorCode || !isLive(r)) return Promise.resolve(result());
+    if (op.republishing) { assertBind(auth); return op.republishing; }
+    const pair = transport.snapshot();
+    if (pair.localReady !== false || pair.paired !== true || !UUID.test(pair.pairingId ?? '')
+      || !UUID.test(pair.generation ?? '') || !UUID.test(pair.peerDeviceId ?? '')) return Promise.resolve(result());
+    // Forgetting a device withdrew READY, not this local binding. Only a new
+    // confirmed bind may re-publish it on a bilaterally approved pairing.
+    const assertCurrentPair = () => {
+      assertBind(auth); assertLive(r);
+      const state = transport.snapshot();
+      if (state.paired !== true || state.pairingId !== pair.pairingId || state.generation !== pair.generation
+        || state.peerDeviceId !== pair.peerDeviceId) fail('HOST_AUTHORITY_RETIRED');
+      return state;
+    };
+    const work = bindTail.then(async () => {
+      if (assertCurrentPair().localReady !== false) return result();
+      // A scoped grant or unfinished work must stay in its original scope.
+      // Retire through the normal path; the confirmed Client may then bind fresh.
+      if (r.existingGrant || r.admissions.size || r.restoredMessageIds?.size) {
+        await retire(r, 'HOST_AUTHORITY_RETIRED'); assertBind(auth); return result();
+      }
+      await track(r.nativeCalls, () => transport.setTargetReadiness({ ready: true, localTargetToken: r.record.localTargetToken }, () => {
+        assertCurrentPair(); return true;
+      }));
+      assertCurrentPair(); return result();
+    });
+    op.republishing = work;
+    bindTail = work.catch(() => {}); bindCalls.add(work);
+    const done = () => { op.republishing = null; bindCalls.delete(work); };
+    work.then(done, done);
+    return work;
+  }
   function bind(input, assertAuthorized, signal) {
     let args, auth;
     try {
+      assertBusinessAuthority();
       args = exact(input, ['sessionId', 'operationId']); if (!SESSION.test(args.sessionId) || !UUID.test(args.operationId)) fail('HOST_INPUT_INVALID');
       authorize(assertAuthorized);
       if (signal !== undefined && (types.isProxy(signal) || !(signal instanceof AbortSignal))) fail('HOST_INPUT_INVALID');
@@ -841,14 +1051,23 @@ export function createAgentHostBinding(input, seams = {}) {
         if (!live(agent, auth.session, args.sessionId)) fail('HOST_CALLER_NOT_LIVE');
         // A retry is a live projection, not the immutable successful reply from
         // an earlier binding. Inflight callers still share exactly one Promise.
-        return existing.settled ? Promise.resolve(operationResult(args.operationId, lookupOperation(args.operationId, args.sessionId), { changed: false })) : existing.promise;
+        return existing.settled ? retrySettledBinding(existing, auth) : existing.promise;
       }
       assertBind(auth);
-    } catch (error) { return Promise.reject(failure(errorCode(error, 'HOST_BIND_FAILED'))); }
+      const saved = loaded && book.records.find(row => row.operationId === args.operationId);
+      if (saved) {
+        if (saved.sessionId !== args.sessionId) fail('HOST_OPERATION_CONFLICT');
+        return Promise.resolve(publicOperation(saved, { changed: false }));
+      }
+    } catch (error) {
+      try { assertHostAuthority(); } catch (authorityError) { return Promise.reject(authorityError); }
+      return Promise.reject(failure(errorCode(error, 'HOST_BIND_FAILED')));
+    }
     const op = { ...args, agent: auth.agent, session: auth.session, record: null, promise: null, settled: false,
       bindingStage: 'queued', failures: createFailureLatch(), resourceErrorCode: null }; operations.set(args.operationId, op);
     const work = bindTail.then(() => perform(op, auth));
-    op.promise = work.then(value => { op.settled = true; return value; }, error => {
+    op.promise = work.then(value => { op.settled = true; assertHostAuthority(); return value; }, error => {
+      op.settled = true; assertHostAuthority();
       const code = errorCode(error, 'HOST_BIND_FAILED');
       // A queued rejection (including retire(previous) failing) is not evidence
       // that this operation owns the previous resource or its branded cause.
@@ -862,7 +1081,147 @@ export function createAgentHostBinding(input, seams = {}) {
     bindTail = op.promise.catch(() => {}); bindCalls.add(op.promise);
     op.promise.then(() => bindCalls.delete(op.promise), () => bindCalls.delete(op.promise)); return op.promise;
   }
+  // Private existing-resource consumer. The durable Host book remains historical;
+  // only this Native-proven live resource may project a confirmed operation.
+  function prepareExistingBinding(sessionId, expectedDigest, assert, signal) {
+    let auth;
+    try {
+      assertBusinessAuthority(); authorize(assert);
+      if (!SESSION.test(sessionId) || !TOKEN.test(expectedDigest)
+        || signal !== undefined && (types.isProxy(signal) || !(signal instanceof AbortSignal))
+        || typeof runtime?.inspectExistingBinding !== 'function' || typeof runtime?.inspectBindingResume !== 'function') fail('HOST_EXISTING_BINDING_INPUT');
+      const agent = ctx.agents?.get(sessionId);
+      auth = { sessionId, agent, session: agent?.session, assert, signal }; assertBind(auth);
+    } catch (error) { return Promise.reject(error); }
+    const work = bindTail.then(async () => {
+      let r, finishBootstrap;
+      const op = { sessionId, agent: auth.agent, session: auth.session, operationId: null, record: null,
+        settled: true, bindingStage: 'acquiring-owner', failures: createFailureLatch(), resourceErrorCode: null };
+      try {
+        assertBind(auth);
+        const observed = await runtime.inspectExistingBinding(sessionId, expectedDigest); assertBind(auth);
+        const fresh = Object.hasOwn(observed, 'record');
+        const grant = fresh ? null : normalizeChannelRenewalGrant(observed.grant);
+        if (fresh ? !observed.record || observed.record.sessionId !== sessionId
+          : grant.originalSessionId !== sessionId || grant.rootId !== observed.rootId || grant.ownerRunId !== observed.runId
+            || !['restoring', 'prepared', 'active'].includes(grant.phase) || !grant.resources.host || !grant.resources.session) fail('HOST_EXISTING_BINDING_STATE');
+        if (current) {
+          if (!current.retired) fail('HOST_EXISTING_BINDING_CONFLICT');
+          await retire(current); assertBind(auth);
+        }
+        await acquire(op, auth, grant); assertBind(auth); assertOwner();
+        existingOwnerOnly = true;
+        const rows = book.records.filter(row => row.sessionId === sessionId
+          && row.bindingId === (fresh ? observed.record.bindingId : grant.originalHostBindingId)
+          && row.revision === (fresh ? observed.record.revision : grant.original.hostRevision));
+        if (rows.length !== 1 || fresh && (bookFile !== currentBookFile || book.revisionTail !== observed.revision
+          || JSON.stringify(rows[0]) !== JSON.stringify(observed.record))) fail('HOST_EXISTING_BINDING_RECORD');
+        const record = Object.freeze({ ...rows[0], localTargetToken: fresh ? rows[0].localTargetToken : grant.scope.localTargetToken });
+        op.operationId = record.operationId; op.record = record; operations.set(op.operationId, op);
+        r = { record, operation: op, existingResource: true, existingGrant: grant, existingConfirmed: false,
+          binding: Object.freeze({ sessionId, revision: record.revision }), agent: auth.agent, session: auth.session,
+          retired: false, committed: false, initialized: false, toolsReady: false, abort: new AbortController(), errorCode: null,
+          resourceErrorCode: null, failures: op.failures, toolDisposers: [], nativeCalls: new Set(), toolCalls: new Set(),
+          modelCalls: new Set(), admissions: new Map(), completions: new Map(), transportVersion: null,
+          bindingStage: 'opening-core', localReadinessPublished: false, observedLocalReady: false, observedPeerReady: false,
+          bootstrapDone: new Promise(resolve => { finishBootstrap = resolve; }), core: null, reader: null, coreStatus: null, dispatchCapture: null };
+        current = r; authorityVersion++;
+        const preparing = () => { assertBind(auth); assertLive(r); assertOwner(); return true; };
+        for (const name of ['readPage', 'snapshot', 'sendMessage', 'request', 'progress', 'result', 'cancel', 'status', 'retry']) if (typeof provider[name] !== 'function') fail('HOST_PROVIDER_INVALID');
+        for (const name of ['setTargetReadiness', 'snapshot', 'currentScope', 'subscribe', 'observeExistingBindingScope', 'assertExistingBindingScope']) if (typeof transport[name] !== 'function') fail('HOST_TRANSPORT_INVALID');
+        if (typeof r.agent.ctx?.effect !== 'function' || typeof r.agent.ctx?.tools?.register !== 'function') fail('HOST_FORMAL_SERVICES_UNAVAILABLE');
+        const query = { bindingId: record.bindingId, ...(!fresh && { grantId: grant.grantId }), cursor: true };
+        const native = await runtime.inspectBindingResume(query); preparing();
+        if (!bindingResumeProofMatchesQuery(native, query) || native.rootId !== observed.rootId || !native.core || !native.cursor) fail('HOST_EXISTING_BINDING_PROOF');
+        const savedCore = JSON.parse(native.core.raw);
+        if (!fresh && savedCore.generation !== grant.resources.host.generation) fail('HOST_EXISTING_BINDING_GENERATION');
+        const initial = JSON.parse(native.cursor.raw), layout = bindingResourcePaths({ bindingId: record.bindingId, ...(!fresh && { grantId: grant.grantId }) });
+        const journal = { identity: native.core.identity, bytes: native.core.bytes, sha256: native.core.sha256 };
+        const dispatcher = wrapDispatcher(r); preparing();
+        r.core = await (deps.openCore ?? openOwnedCore)({ directory: path.join(path.dirname(directory), layout.coreDirectory), binding: r.binding,
+          ...(!fresh && { grantId: grant.grantId }), resume: { generation: savedCore.generation, directoryIdentity: native.coreIdentity, journal },
+          dispatcher, clock: now, isEnabled: () => dispatchEnabled(r), assertAuthority: () => { assertLive(r); if (!r.committed) assertBind(auth); return true; }, runtime });
+        if (invalidError) { try { r.core?.invalidate?.(invalidError); } catch { /* retain the late resource for the original join */ } }
+        preparing();
+        r.reader = createBindingReader(r, path.join(path.dirname(directory), layout.cursor), preparing, initial);
+        if (r.reader.status().phase !== 'ready') fail('HOST_READER_NOT_READY');
+        r.coreStatus = await track(r.modelCalls, () => r.core.status()); preparing();
+        // Old work has no current-process admission. Preserve it without freezing,
+        // submitting, completing or replaying it; only a real local completion
+        // may remove its original IDs from this in-memory recovery boundary.
+        r.restoredMessageIds = new Set(savedCore.records.filter(item => item.state !== 'done').map(item => item.id));
+        r.initialized = true;
+        const immutable = value => { const { phase: _phase, errorCode: _error, ...rest } = value; return JSON.stringify(rest); };
+        const before = fresh ? JSON.stringify(observed.record) : immutable(grant);
+        const activeGrant = async () => {
+          const actual = await track(r.nativeCalls, () => runtime.inspectExistingBinding(sessionId, fresh ? expectedDigest : undefined)); preparing();
+          if (fresh) {
+            if (actual.rootId !== observed.rootId || actual.runId !== observed.runId
+              || JSON.stringify(actual.record) !== before) fail('HOST_EXISTING_BINDING_CHANGED');
+            return;
+          }
+          const active = normalizeChannelRenewalGrant(actual.grant);
+          if (actual.rootId !== grant.rootId || actual.runId !== grant.ownerRunId || active.phase !== 'active'
+            || immutable(active) !== before) fail('HOST_EXISTING_BINDING_CHANGED');
+        };
+        let activationStarted = false;
+        return Object.freeze({
+          activate() {
+            if (activationStarted) return Promise.reject(failure('HOST_EXISTING_BINDING_ALREADY_ACTIVATED'));
+            activationStarted = true;
+            const activation = bindTail.then(async () => {
+              try {
+                preparing(); await activeGrant(); preparing();
+                // Local Native target preparation is not a verified remote business scope.
+                const witness = fresh ? null : transport.observeExistingBindingScope(grant.scope, preparing, true); preparing();
+                if (witness) transport.assertExistingBindingScope(witness, preparing);
+                r.unsubscribe = transport.subscribe(snapshot => { if (!r.retired) getContext(snapshot); });
+                if (typeof r.unsubscribe !== 'function') fail('HOST_TRANSPORT_INVALID');
+                setBindingStage(op, 'registering-tools', r); installTools(r); preparing();
+                if (!r.initialized || !r.toolsReady || r.reader.status().phase !== 'ready') fail('HOST_NOT_READY');
+                // As in fresh bind, local commit precedes the READY frame. getContext still
+                // requires the actual two-sided readiness and exact six-field grant scope.
+                r.existingConfirmed = true; r.committed = true;
+                setBindingStage(op, 'publishing-readiness', r);
+                await track(r.nativeCalls, () => transport.setTargetReadiness({ ready: true, localTargetToken: record.localTargetToken }, () => {
+                  preparing(); if (witness) transport.assertExistingBindingScope(witness, preparing);
+                  if (!r.initialized || !r.toolsReady || r.reader.status().phase !== 'ready') fail('HOST_NOT_READY');
+                  return true;
+                })); preparing();
+                r.localReadinessPublished = true;
+                await activeGrant(); preparing();
+                const state = transport.snapshot(), scope = transport.currentScope(); preparing();
+                if (witness) transport.assertExistingBindingScope(witness, preparing);
+                if (!integer(state?.authorityVersion) || state.localReady !== true || r.reader.status().phase !== 'ready') fail('HOST_NOT_READY');
+                if (scope === null) {
+                  if (state.peerReady === true || state.ready === true) fail('HOST_EXISTING_BINDING_SCOPE');
+                  setBindingStage(op, 'waiting-peer', r);
+                  return publicOperation(record);
+                }
+                if (state.peerReady !== true || state.ready !== true || validateAgentMessageScope(scope).localTargetToken !== record.localTargetToken
+                  || !fresh && !sameScope(scope, grant.scope)) fail('HOST_EXISTING_BINDING_SCOPE');
+                setBindingStage(op, 'ready', r);
+                if (!getContext(undefined, false).localReady) fail('HOST_EXISTING_BINDING_SCOPE');
+                return publicOperation(record);
+              } catch (error) { await retire(r, errorCode(error, 'HOST_BIND_FAILED')); throw error; }
+            });
+            bindTail = activation.catch(() => {}); bindCalls.add(activation);
+            activation.then(() => bindCalls.delete(activation), () => bindCalls.delete(activation)); return activation;
+          },
+          close: () => retire(r),
+          snapshot: () => Object.freeze({ prepared: !!r.core && !!r.reader && !r.retired && isLive(r), active: r.committed && isLive(r),
+            closed: r.core?.snapshot?.().closed === true }),
+        });
+      } catch (error) {
+        if (r) { finishBootstrap(); await retire(r, errorCode(error, 'HOST_BIND_FAILED')); }
+        throw error;
+      } finally { finishBootstrap?.(); }
+    });
+    bindTail = work.catch(() => {}); bindCalls.add(work);
+    work.then(() => bindCalls.delete(work), () => bindCalls.delete(work)); return work;
+  }
   function tick() {
+    try { assertBusinessAuthority(); } catch (error) { return Promise.reject(error); }
     const r = current;
     if (r && !r.retired && !isLive(r)) void retire(r, 'HOST_AGENT_RETIRED');
     if (!r || !isLive(r) || !r.committed || !r.initialized || !getContext().localReady) return Promise.resolve(status());
@@ -871,6 +1230,7 @@ export function createAgentHostBinding(input, seams = {}) {
       const before = capture(r), readerBefore = r.reader.status(); r.pumpCapture = before; r.readRejected = false;
       try { await r.reader.pump(); }
       catch (error) {
+        assertHostAuthority();
         // Reader also wraps validation/authority exceptions as READ_IO_FAILED.
         // Brand only an observed provider-read rejection, with every fence and
         // committed cursor still intact; never ingest/persist/owner failures.
@@ -887,7 +1247,7 @@ export function createAgentHostBinding(input, seams = {}) {
         throw error;
       } finally { r.pumpCapture = null; r.readRejected = false; }
       check(r, before);
-      if (!r.dispatchCapture && !r.nativeCalls.size) {
+      if (!r.restoredMessageIds?.size && !r.dispatchCapture && !r.nativeCalls.size) {
         selectAdmissionBatch(r); r.dispatchCapture = capture(r);
         try { await track(r.modelCalls, () => r.core.dispatchNext()); } finally { r.dispatchCapture = null; }
         check(r, before);
@@ -897,38 +1257,37 @@ export function createAgentHostBinding(input, seams = {}) {
     r.tickPromise = operation.finally(() => { r.tickPromise = null; }); r.tickPromise.catch(() => {}); return r.tickPromise;
   }
   async function idle() {
-    await bindTail;
-    const r = current; if (r?.tickPromise) await r.tickPromise.catch(() => {});
-    if (r) while (r.nativeCalls.size || r.toolCalls.size || r.modelCalls.size) await Promise.allSettled([...r.nativeCalls, ...r.toolCalls, ...r.modelCalls]);
-    if (r && typeof provider.flush === 'function') await provider.flush();
-    if (r?.retirePromise) await r.retirePromise;
+    assertHostAuthority(); await bindTail; assertHostAuthority();
+    const r = current; if (r?.tickPromise) { await r.tickPromise.catch(() => {}); assertHostAuthority(); }
+    if (r) while (r.nativeCalls.size || r.toolCalls.size || r.modelCalls.size) { await Promise.allSettled([...r.nativeCalls, ...r.toolCalls, ...r.modelCalls]); assertHostAuthority(); }
+    if (r && typeof provider.flush === 'function') { await provider.flush(); assertHostAuthority(); }
+    if (r?.retirePromise) { await r.retirePromise; assertHostAuthority(); }
     return status();
   }
   function dispose() {
     if (disposePromise) return disposePromise;
+    try { assertHostAuthority(); } catch (error) { return Promise.reject(error); }
     let barrier;
-    try { barrier = beginRuntimeBarrier(runtime, 'host-dispose'); }
-    catch (error) {
-      const rootCause = (actualFailedOwner()?.failures ?? current?.failures ?? hostFailures).capture(error, { stage: 'host-dispose', origin: 'host', lifecycle: 'stop' });
-      failRuntimeBarrier(runtime, null, error, 'host-dispose'); poisoned = true;
-      disposePromise = Promise.reject(brandAgentFailure(failure('HOST_DRAIN_FAILED'), { rootCause, resourceErrorCode: 'HOST_DRAIN_FAILED' }));
-      disposePromise.catch(() => {}); return disposePromise;
-    }
     closed = true; authorityVersion++;
-    const retiring = current ? retire(current, 'HOST_DISPOSED') : Promise.resolve();
-    disposePromise = (async () => {
-      await bindTail; await retiring; await settled([...retirements]);
+    disposePromise = Promise.resolve().then(async () => {
+      assertHostAuthority(); barrier = await beginRuntimeBarrierAsync(runtime, 'host-dispose'); assertHostAuthority();
+      const retiring = current ? retire(current, 'HOST_DISPOSED') : Promise.resolve();
+      // Retirements are joined even if an earlier bind failed. No release is
+      // attempted until every accepted native/tool/model join has completed.
+      await bindTail; assertHostAuthority(); await retiring; assertHostAuthority(); await settled([...retirements]); assertHostAuthority();
       if (poisoned) fail('HOST_DRAIN_FAILED');
-      if (isOwner()) { lease(); lease = null; }
-      barrier?.complete();
+      if (isOwner()) { await lease(); assertHostAuthority(); lease = null; }
+      await barrier?.complete(); assertHostAuthority();
       if (owners?.get(PROCESS_KEY) === owner) owners.delete(PROCESS_KEY);
-    })().catch(error => {
+    }).catch(async error => {
+      assertHostAuthority();
       const rootCause = (actualFailedOwner()?.failures ?? current?.failures ?? hostFailures).capture(error, { stage: 'host-dispose', origin: 'host', lifecycle: 'stop' });
-      failRuntimeBarrier(runtime, barrier, error, 'host-dispose'); poisoned = true; book.blocked = true;
+      poisoned = true; if (!existingOwnerOnly) book.blocked = true;
       if (current) { current.errorCode = 'HOST_DRAIN_FAILED'; current.resourceErrorCode = 'HOST_DRAIN_FAILED'; }
-      try { if (isOwner()) persist(); } catch {}
+      await failRuntimeBarrierAsync(runtime, barrier, error, 'host-dispose');
+      try { if (isOwner() && !existingOwnerOnly) persist(); } catch {}
       throw brandAgentFailure(failure('HOST_DRAIN_FAILED'), { rootCause, resourceErrorCode: 'HOST_DRAIN_FAILED' });
     }); disposePromise.catch(() => {}); return disposePromise;
   }
-  return Object.freeze({ bind, query, queryForSession, status, tick, idle, dispose, getContext: () => getContext() });
+  return Object.freeze({ bind, assertFreshBindAllowed, hasCurrentBindingBook, prepareExistingBinding, query, queryForSession, status, tick, idle, dispose, invalidate, getContext: () => getContext() });
 }

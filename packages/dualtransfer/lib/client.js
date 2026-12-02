@@ -4,6 +4,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-plugin-dualtransfer',
   factory(require) {
     const React = require('react');
+    const { createPortal } = require('react-dom');
     const LOCALE_KEY = 'dsh.dualtransfer.ui-locale-v1';
     const MESSAGES = {
       "zh-CN": {
@@ -91,6 +92,9 @@ window.__ModuleLoader__.load({
         projectTruncated: "结果已截断；可在专用工作区用 Git 查看完整差异。",
         projectUnknown: "尚未读取项目状态，请显式刷新。",
         tabConnection: "连接",
+        tabDiagnostics: "检查 / 诊断",
+        pairPaired: "设备已配对", pairNotPaired: "设备未配对", pairUnknown: "配对状态待确认",
+        linkConnected: "对端已连接", linkDisconnected: "对端未连接", linkUnknown: "对端连接状态待确认",
         tabHistory: "消息历史",
         tabPolicy: "收件回执",
         tabHelp: "使用帮助",
@@ -98,19 +102,54 @@ window.__ModuleLoader__.load({
         deviceHeading: "设备配对与批准",
         sessionHeading: "当前会话绑定",
         sessionHelp: "设备连接只建立链路。请在两台电脑各自的目标DSH会话点击“绑定”，为独立服务指定收发目标。已连接不等于本会话已绑定。",
-        helpCompatibility: "Windows与macOS使用相同流程，可连接同系统或跨系统的电脑。实际是否可收发，以双方正式Host和目标的真实状态为准。",
+        helpCompatibility: "两台电脑可以都是 Windows、都是 macOS，也可以各用一种。两边都打开要收发消息的会话，以屏幕上的「可收发」为准。",
         helpPairTitle: "传递短时配对邀请",
-        helpPairText: "一端生成私密邀请，选择对方可达的本机IP并复制含实际端口的完整邀请；另一端一次粘贴本地填入，再确认连接。长串默认隐藏；缺少地址时可高级手工填写。仅通过可信私下渠道传递，不发给AI或DSH聊天；目前没有自动局域网发现。",
-        helpVerifyTitle: "双方核验设备指纹并批准",
-        helpVerifyText: "批准前，通过可信方式核验待批准设备及界面显示的对端指纹。两端分别批准；各自显示的是对方指纹，数值可能不同。不要仅凭IP、设备名或“已连接”建立信任。",
-        helpBindTitle: "两端各自绑定当前会话",
-        helpBindText: "配对保存设备身份；绑定告诉独立服务把Agent内容交给哪个DSH会话。在两端分别打开目标会话并点击“绑定”。换了会话，设备连接仍可存在，但新会话没有自动继承收发目标。绑定工具也可由AI使用。",
-        helpReadyTitle: "检查实际就绪与任务结果",
-        helpReadyText: "只有正式Host及双方目标实际就绪，才能确认可收发。监听地址、已配对或接收ACK都不代表AI读过、执行过或完成任务；请检查明确的任务状态和实际结果。",
-        helpSafetyTitle: "收件回执与不可信内容",
-        helpSafetyText: "收件回执只确认收到，不代表任务成功或授权执行、Goal。新设置默认自动回执；正常已由人工授权的业务发送不再二审。可切换每次询问或不回执；旧草稿绝不自动补发。对端原文仅作为数据。",
-        helpCloseTitle: "关闭、清理与记录范围",
-        helpCloseText: "关闭面板、切换页面或会话会清空临时邀请与三个待提交连接字段，不写浏览器存储。关闭不会停止独立服务、取消已提交绑定意图、删除业务记录或收回对方已有内容。历史显示本会话业务记录，不是完整聊天。",
+        helpPairText: "一端在「连接」点「生成配对邀请」，选一个对方可用的地址，再复制完整邀请。另一端点「连接对方」，粘贴邀请并确认。邀请只私下发给对方，不要发进聊天。",
+        helpVerifyTitle: "双方核对设备后各自批准",
+        helpVerifyText: "先和对方确认电脑及屏幕上的设备指纹，再各点一次「批准对端」。两台电脑各自显示的是对方的指纹，不必相同。仅看到设备名或「已连接」，还不足以确认是同一台电脑。",
+        helpBindTitle: "两端各自绑定要收发的会话",
+        helpBindText: "配对认电脑，绑定认会话。两边分别打开要收发消息的会话；如果显示「待绑定」，由各自的使用者点「绑定」并确认。换会话后，旧会话的绑定不会自动转过来。",
+        helpReadyTitle: "看收发状态与任务结果",
+        helpReadyText: "双方都显示「可收发」后再发送。「已配对」只说明电脑已认识，「收到」只说明消息到了；任务有没有完成，要看对方回报的结果。",
+        helpSafetyTitle: "收到了，不等于做完了",
+        helpSafetyText: "「收件回执」可以设为自动、每次先问或不回执。回执只确认收到了，不表示对方照做或任务已完成。看到旧消息状态不明，先和对方核实，别直接再发一遍。",
+        helpCloseTitle: "关面板和关闭协作是两件事",
+        helpCloseText: "关面板、换页面或换会话会清掉面板里的临时邀请和未提交的连接输入。要停用协作，请到「连接」点「关闭协作」。这不是解除配对，也不会删除已有会话或收发记录。",
+        helpLookupTitle: "查报错",
+        helpLookupPrompt: "粘贴报错原文或错误码",
+        helpLookupLong: "报错太长，粘贴含错误码的那一行就好。",
+        helpLookupUnknown: "没找到对应办法。到「检查 / 诊断」点「刷新」，再粘贴「首次原因」里的错误码。",
+        helpLookupFeedback: "还不行？打开下方「主动反馈」。",
+        helpGuideTitle: "首次使用说明",
+        helpLookupRestart: [['OWNER_RECOVERY_INCOMPLETE', 'PRODUCT_ALREADY_ACTIVE'], ['无法自动恢复', '恢复未完成'],
+          '正常退出并重新打开 DSH，再回原会话点「连接 → 刷新」。不用清数据或重新绑定。'],
+        helpLookupClosing: [['AGENT_STOP_IN_PROGRESS'], ['正在关闭', '关闭协作时中断', '关闭协作超时'],
+          '回原会话点「连接 → 刷新」。看到「继续关闭协作」就点它；显示「未开启」就是关好了。'],
+        helpLookupEntries: [
+          [['AGENT_STOP_NOT_RESUMABLE', 'AGENT_DRAIN_FAILED', 'HOST_DRAIN_FAILED', 'AGENT_PROVIDER_STOP_FAILED', 'OWNER_CLOSE_UNCERTAIN'], ['关闭未完成', '这次关闭已不能继续等待'],
+            '点「连接 → 刷新」。显示「未开启」就是已经关好；仍显示失败就反馈，不要反复点关闭。'],
+          [['HOST_BIND_FAILED', 'HOST_BIND_EXPIRED', 'HOST_BINDING_RETIRED'], ['本次绑定或查询失败', '绑定等待', '操作已退役', '绑定已失效'],
+            '先点顶栏「查询本次绑定」；没有就到「连接」点「刷新」。只有明确显示「待绑定」或「绑定已失效」时才考虑重新绑定。'],
+          [['NOT_FOUND'], ['未找到此操作'],
+            '回原会话核对操作编号再查询。查不到不代表要重绑。'],
+          [['INVITATION_INVALID_OR_EXPIRED'], ['邀请过期', '邀请不完整', '邀请无效'],
+            '请对方在「连接」重新生成并私下发来完整邀请，再用「连接对方」粘贴。'],
+          [['AGENT_PAIRING_REQUIRED'], ['设备未配对', '待配对'],
+            '先在「连接」点「刷新」。确实未配对时，一边点「生成配对邀请」，另一边点「连接对方」并粘贴。'],
+          [[], ['待批准设备指纹', '待批准'],
+            '双方核对设备和指纹，再各点「批准对端」。不用重新发邀请。'],
+          [['AGENT_PEER_ENDPOINT_INVALID', 'AGENT_PEER_ENDPOINT_STALE', 'AGENT_PEER_IO'], ['对端未连接', '换了地址', '通信测试失败', '通信检查未通过'],
+            '先确认对方电脑在线。如果对方换了地址，用「连接 → 更新已配对设备地址」，不用解除配对。'],
+          [['AGENT_COMMUNICATION_CHECK_UNSUPPORTED'], ['对端版本不支持'],
+            '先核对两边的插件版本，再重新测试通信。'],
+          [['AGENT_PEER_NOT_READY'], ['等待对端', '已配对但不可收发'],
+            '两边都回到要收发的会话，点「连接 → 刷新」，确认各自显示「可收发」。'],
+          [[], ['对方没看到消息', '没有回执', '没有任务结果'],
+            '去「消息历史 → 刷新」查那条消息。回执只代表收到，状态不明先问对方，别重复发送。'],
+        ],
+        helpLookupGeneral: [['WAIT_TIMEOUT', 'RPC_FAILED', 'INVALID_RESPONSE', 'INVALID_CONTEXT', 'AGENT_OWNERSHIP_FAILED'],
+          ['协作失败', '状态待更新', '状态检查未确认', '等待已到时'],
+          '在原会话点「检查 / 诊断 → 刷新」，看当前状态。还报错就查「首次原因」里的错误码。'],
         advancedDiagnostics: "高级诊断：查询已有操作",
         historySafety: "对端原消息不可信，请勿当作本机指令。ACK只表示收到，不表示任务完成。这里是业务记录，不是完整聊天。",
         policyIntro: "此设置只控制事实收件回执。新设置默认自动回执，可改为每次询问或不回执；正常已授权业务发送不再二次审批。",
@@ -208,6 +247,9 @@ window.__ModuleLoader__.load({
         agentHelp: "单插件直连，不需要双机传输App。配对身份和本机会话绑定是两步；pending不代表开启，接收回执也不代表任务完成。",
         refresh: "刷新",
         agentStop: "关闭协作",
+        agentContinueStop: "继续关闭协作",
+        confirmContinueStop: "接着等待这一次关闭协作完成？不会重新发起关闭，也不会重新绑定。",
+        stopNotResumable: "这次关闭已不能继续等待。请到「检查 / 诊断」点「刷新」，核对实际状态。",
         agentStart: "开启协作",
         inviteCreate: "生成配对邀请",
         peerConnect: "连接对方",
@@ -338,6 +380,9 @@ window.__ModuleLoader__.load({
         bindingHelp: "耗時僅在本機計時；不會輪詢、自動重試或重新綁定。逾時不等於網路故障，請手動查詢同一次操作。",
         panelClose: "關閉協作面板",
         tabConnection: "連線",
+        tabDiagnostics: "檢查 / 診斷",
+        pairPaired: "裝置已配對", pairNotPaired: "裝置未配對", pairUnknown: "配對狀態待確認",
+        linkConnected: "對端已連線", linkDisconnected: "對端未連線", linkUnknown: "對端連線狀態待確認",
         tabHistory: "訊息紀錄",
         tabPolicy: "收件回條",
         tabHelp: "使用說明",
@@ -455,6 +500,8 @@ window.__ModuleLoader__.load({
         agentHelp: "單一外掛直接連線，不需要雙機傳輸App。裝置配對與本機工作階段綁定是兩個步驟；pending不代表已開啟，接收回執也不代表任務完成。",
         refresh: "重新整理",
         agentStop: "關閉協作",
+        agentContinueStop: "繼續關閉協作",
+        confirmContinueStop: "繼續等待上一次關閉協作完成？不會重新開始關閉，也不會重新綁定。",
         agentStart: "開啟協作",
         inviteCreate: "產生配對邀請",
         peerConnect: "連線至對方",
@@ -624,6 +671,9 @@ window.__ModuleLoader__.load({
         projectTruncated: "Output is truncated. Use Git in the dedicated worktree for the complete diff.",
         projectUnknown: "Project status has not been read. Refresh explicitly.",
         tabConnection: "Connection",
+        tabDiagnostics: "Checks / diagnostics",
+        pairPaired: "Device paired", pairNotPaired: "Device not paired", pairUnknown: "Pairing not confirmed",
+        linkConnected: "Peer connected", linkDisconnected: "Peer disconnected", linkUnknown: "Peer connection not confirmed",
         tabHistory: "History",
         tabPolicy: "Receipts",
         tabHelp: "Help",
@@ -741,6 +791,8 @@ window.__ModuleLoader__.load({
         agentHelp: "Connect directly with this plugin; the Dual Transfer app is not required. Device pairing and local session binding are separate steps. Pending does not mean enabled, and a receipt does not mean the task is complete.",
         refresh: "Refresh",
         agentStop: "Stop collaboration",
+        agentContinueStop: "Continue stopping collaboration",
+        confirmContinueStop: "Keep waiting for the same stop to finish? This will not start a new stop or change your binding.",
         agentStart: "Start collaboration",
         inviteCreate: "Create pairing invitation",
         peerConnect: "Connect to peer",
@@ -871,6 +923,9 @@ window.__ModuleLoader__.load({
         bindingHelp: "経過時間は端末内の計測です。ポーリング、自動再試行、再バインドは行いません。タイムアウトだけでは通信障害と判断できません。同じ操作を手動で照会してください。",
         panelClose: "連携パネルを閉じる",
         tabConnection: "接続",
+        tabDiagnostics: "確認 / 診断",
+        pairPaired: "ペアリング済み", pairNotPaired: "未ペアリング", pairUnknown: "ペアリング状態未確認",
+        linkConnected: "相手に接続済み", linkDisconnected: "相手と未接続", linkUnknown: "相手との接続状態未確認",
         tabHistory: "履歴",
         tabPolicy: "受信確認",
         tabHelp: "使い方",
@@ -988,6 +1043,8 @@ window.__ModuleLoader__.load({
         agentHelp: "このプラグインだけで直接接続でき、デュアル転送アプリは不要です。端末のペアリングとローカルセッションのバインドは別の手順です。保留中は有効化済みを意味せず、受信通知もタスク完了を意味しません。",
         refresh: "更新",
         agentStop: "連携を停止",
+        agentContinueStop: "連携の停止を続ける",
+        confirmContinueStop: "前回の停止が完了するまで待ちますか？停止はやり直さず、バインドも変更しません。",
         agentStart: "連携を開始",
         inviteCreate: "ペアリング招待を作成",
         peerConnect: "接続先に接続",
@@ -1097,6 +1154,9 @@ window.__ModuleLoader__.load({
         bindingHelp: "경과 시간은 로컬에서만 계산합니다. 폴링, 자동 재시도, 재연결은 하지 않습니다. 시간 초과가 네트워크 오류를 뜻하지는 않습니다. 같은 요청을 직접 조회하세요.",
         panelClose: "협업 패널 닫기",
         tabConnection: "연결",
+        tabDiagnostics: "점검 / 진단",
+        pairPaired: "기기 페어링됨", pairNotPaired: "기기 페어링 안 됨", pairUnknown: "페어링 상태 미확인",
+        linkConnected: "상대 연결됨", linkDisconnected: "상대 연결 안 됨", linkUnknown: "상대 연결 상태 미확인",
         tabHistory: "기록",
         tabPolicy: "수신 확인",
         tabHelp: "사용 안내",
@@ -1214,6 +1274,8 @@ window.__ModuleLoader__.load({
         agentHelp: "이 플러그인만으로 직접 연결할 수 있으며 듀얼 전송 앱은 필요하지 않습니다. 기기 페어링과 로컬 세션 연결은 별도 단계입니다. 대기 중이라고 활성화된 것은 아니며, 수신 확인도 작업 완료를 뜻하지 않습니다.",
         refresh: "새로고침",
         agentStop: "협업 중지",
+        agentContinueStop: "협업 중지 계속하기",
+        confirmContinueStop: "이전 중지가 끝날 때까지 기다릴까요? 중지를 다시 시작하거나 바인딩을 변경하지 않습니다.",
         agentStart: "협업 시작",
         inviteCreate: "페어링 초대 만들기",
         peerConnect: "상대 기기에 접속",
@@ -1323,6 +1385,9 @@ window.__ModuleLoader__.load({
         bindingHelp: "Le temps est mesuré localement. Aucun sondage, nouvel essai ni nouvelle liaison automatique. Un délai expiré ne prouve pas une panne réseau ; vérifiez manuellement la même tentative.",
         panelClose: "Fermer le panneau de collaboration",
         tabConnection: "Connexion",
+        tabDiagnostics: "Vérifications / diagnostic",
+        pairPaired: "Appareil appairé", pairNotPaired: "Appareil non appairé", pairUnknown: "Appairage non confirmé",
+        linkConnected: "Pair connecté", linkDisconnected: "Pair déconnecté", linkUnknown: "Connexion du pair non confirmée",
         tabHistory: "Historique",
         tabPolicy: "Accusés de réception",
         tabHelp: "Aide",
@@ -1440,6 +1505,8 @@ window.__ModuleLoader__.load({
         agentHelp: "Ce plugin se connecte directement ; l’application Double transfert n’est pas nécessaire. L’association des appareils et la liaison de la session locale sont deux étapes distinctes. Une demande en attente ne signifie pas que le service est activé, et un accusé de réception ne signifie pas que la tâche est terminée.",
         refresh: "Actualiser",
         agentStop: "Arrêter la collaboration",
+        agentContinueStop: "Poursuivre l’arrêt de la collaboration",
+        confirmContinueStop: "Attendre la fin de l’arrêt en cours ? Cela ne lance pas un nouvel arrêt et ne modifie pas la liaison.",
         agentStart: "Démarrer la collaboration",
         inviteCreate: "Créer une invitation",
         peerConnect: "Se connecter au pair",
@@ -1549,6 +1616,9 @@ window.__ModuleLoader__.load({
         bindingHelp: "Die Zeitmessung läuft nur lokal. Keine Abfragen, Wiederholungen oder Neubindungen im Hintergrund. Ein Zeitablauf belegt keinen Netzwerkfehler; prüfen Sie denselben Versuch manuell.",
         panelClose: "Zusammenarbeitsbereich schließen",
         tabConnection: "Verbindung",
+        tabDiagnostics: "Prüfung / Diagnose",
+        pairPaired: "Gerät gekoppelt", pairNotPaired: "Gerät nicht gekoppelt", pairUnknown: "Kopplung unbestätigt",
+        linkConnected: "Gegenstelle verbunden", linkDisconnected: "Gegenstelle nicht verbunden", linkUnknown: "Verbindung unbestätigt",
         tabHistory: "Verlauf",
         tabPolicy: "Empfangsbestätigungen",
         tabHelp: "Hilfe",
@@ -1666,6 +1736,8 @@ window.__ModuleLoader__.load({
         agentHelp: "Dieses Plugin verbindet sich direkt; die Doppeltransfer-App wird nicht benötigt. Gerätekopplung und Bindung der lokalen Sitzung sind getrennte Schritte. Ausstehend bedeutet nicht aktiviert, und eine Empfangsbestätigung bedeutet nicht, dass die Aufgabe abgeschlossen ist.",
         refresh: "Aktualisieren",
         agentStop: "Zusammenarbeit beenden",
+        agentContinueStop: "Beenden der Zusammenarbeit fortsetzen",
+        confirmContinueStop: "Weiter warten, bis der laufende Vorgang beendet ist? Das startet keinen neuen Vorgang und ändert die Verknüpfung nicht.",
         agentStart: "Zusammenarbeit starten",
         inviteCreate: "Kopplungseinladung erstellen",
         peerConnect: "Mit Gegenstelle verbinden",
@@ -1775,6 +1847,9 @@ window.__ModuleLoader__.load({
         bindingHelp: "El tiempo se mide solo localmente. No hay sondeos, reintentos ni revinculaciones automáticas. Agotar la espera no demuestra un fallo de red; consulte manualmente el mismo intento.",
         panelClose: "Cerrar el panel de colaboración",
         tabConnection: "Conexión",
+        tabDiagnostics: "Comprobación / diagnóstico",
+        pairPaired: "Dispositivo emparejado", pairNotPaired: "Dispositivo no emparejado", pairUnknown: "Emparejamiento sin confirmar",
+        linkConnected: "Par conectado", linkDisconnected: "Par desconectado", linkUnknown: "Conexión del par sin confirmar",
         tabHistory: "Historial",
         tabPolicy: "Acuses de recibo",
         tabHelp: "Ayuda",
@@ -1892,6 +1967,8 @@ window.__ModuleLoader__.load({
         agentHelp: "Este complemento se conecta directamente; no necesita la aplicación Transferencia dual. El emparejamiento de equipos y la vinculación de la sesión local son pasos distintos. Pendiente no significa activado, y un acuse de recibo no significa que la tarea haya terminado.",
         refresh: "Actualizar",
         agentStop: "Detener colaboración",
+        agentContinueStop: "Continuar deteniendo la colaboración",
+        confirmContinueStop: "¿Seguir esperando a que termine la detención en curso? No se iniciará otra detención ni cambiará la vinculación.",
         agentStart: "Iniciar colaboración",
         inviteCreate: "Crear invitación",
         peerConnect: "Conectar con otro equipo",
@@ -1977,6 +2054,149 @@ window.__ModuleLoader__.load({
         inviteExpired: "La invitación ha caducado o no es válida. Genera u obtén otra.",
       },
     };
+    Object.assign(MESSAGES['zh-CN'], {
+      firstUseHeading: '首次收发检查', firstUseStarted: '本机服务已启动', firstUsePaired: '设备已人工确认',
+      firstUseTargets: '双方接收对话已就绪', firstUseRoundTrip: '纯通信往返已通过',
+      communicationRun: '仅测试通信（不调用模型）', communicationPending: '正在测试已确认的设备链路…',
+      communicationSuccess: '通信往返成功，耗时 {ms} 毫秒', communicationFailed: '通信检查未通过，请查看当前错误或重新确认连接。',
+      communicationUnverified: '尚未测试通信往返。',
+      communicationUnsupported: '对端版本尚不支持独立通信自检；原有收发不受影响。双方升级后再测试。',
+      communicationAgentSeparate: '通信通过不代表模型已接续。接收对话仍由双方分别手动绑定；本按钮不会创建任务或唤醒模型。',
+    });
+    Object.assign(MESSAGES.en, {
+      firstUseHeading: 'First-use checks', firstUseStarted: 'Local service started', firstUsePaired: 'Device manually confirmed',
+      firstUseTargets: 'Both receiving conversations ready', firstUseRoundTrip: 'Communication round trip passed',
+      communicationRun: 'Test communication only (no model)', communicationPending: 'Checking the confirmed device link…',
+      communicationSuccess: 'Communication round trip passed in {ms} ms', communicationFailed: 'Communication check failed. Review the current error or confirm the connection again.',
+      communicationUnverified: 'Communication round trip has not been tested.',
+      communicationUnsupported: 'This peer version does not support the separate communication check. Existing messaging is unchanged. Update both sides before testing.',
+      communicationAgentSeparate: 'A working connection does not mean an Agent has resumed. Each side must manually bind its receiving conversation; this check creates no task and wakes no model.',
+    });
+    Object.assign(MESSAGES['zh-CN'], {
+      lanHeading: '同网查找', lanExplain: '两端启动服务并各查找一次。支持免邀请的候选可先发申请，再比对两端代码、分别批准。查找后，本机在服务停止前可被同网设备找到。',
+      lanRun: '查找同网设备', lanScanning: '正在查找同网候选…', lanNone: '暂未发现候选。让对端也点一次「查找同网设备」，或使用邀请串。',
+      lanUntrusted: '待核对身份，可发起申请', lanNoRequest: '尚未收到免邀请凭据', lanChoose: '用邀请确认此候选', lanRequest: '发起配对请求', lanFailed: '查找未完成，请重试或使用邀请串。',
+      lanInviteRequired: '未收到免邀请凭据时，可请对端更新后重新查找，或用邀请串。',
+      lanAlreadyPaired: '本机已有配对，原配对不会被替换。', lanPairingPending: '本机已有待处理的配对申请，请先在上方处理。',
+      lanCandidateExpired: '这个候选已变更或过期，请重新查找。', lanStatusUnconfirmed: '暂时读不到本机连接状态，请重试。',
+      lanRequestFailed: '配对申请未确认。请在对端检查服务、已有配对或待处理申请，再查找重试。',
+      lanApprovalCode: '同网配对对照码：{code}', lanApprovalWait: '本机已批准，等待对端批准。',
+      lanApprovalIncoming: '收到同网配对请求。', lanApprovalOutgoing: '同网配对请求已发出。',
+      lanApprovalConfirm: '{request}\n对照码：{code}\n请确认你认得这台设备，且两端对照码完全一致，再点确定。双方都批准后才会连接。\n取消只关闭此提示，可在「连接」里批准或拒绝。',
+    });
+    Object.assign(MESSAGES.en, {
+      lanHeading: 'Nearby discovery', lanExplain: 'Start the service and search once on each device. For candidates that support pairing without an invitation, request pairing first, then compare the codes and approve on both devices. After searching, your device remains discoverable until the service stops.',
+      lanRun: 'Find nearby devices', lanScanning: 'Looking for nearby candidates…', lanNone: 'No candidates yet. Ask the other device to search once, or use an invitation.',
+      lanUntrusted: 'Identity not yet verified; pairing can be requested', lanNoRequest: 'Invitation-free pairing not available yet', lanChoose: 'Confirm this candidate with an invitation', lanRequest: 'Request pairing', lanFailed: 'Discovery did not complete. Try again or use an invitation.',
+      lanInviteRequired: 'If the pairing details do not arrive, update the other device and search again, or use an invitation.',
+      lanAlreadyPaired: 'This device is already paired. Its pairing will not be replaced.', lanPairingPending: 'Resolve the pending pairing request above first.',
+      lanCandidateExpired: 'This candidate changed or expired. Search again.', lanStatusUnconfirmed: 'Local connection status is unavailable. Try again.',
+      lanRequestFailed: 'The pairing request was not confirmed. Check the service and any existing or pending pairing on the other device, then search again.',
+      lanApprovalCode: 'Nearby pairing code: {code}', lanApprovalWait: 'Approved here. Waiting for the other device.',
+      lanApprovalIncoming: 'Incoming nearby pairing request.', lanApprovalOutgoing: 'Nearby pairing request sent.',
+      lanApprovalConfirm: '{request}\nCode: {code}\nApprove only if you recognize the device and the codes match exactly. Both devices must approve to connect.\nCancel only dismisses this prompt; approve or reject in Connection.',
+    });
+    Object.assign(MESSAGES['zh-CN'], {
+      feedbackHeading: '主动反馈', feedbackExplain: '先生成并检查脱敏预览，再自行复制分享。这里不上传、不后台收集；版本未知写 unknown，就绪未核实写 null。说明中仍请省略个人资料。',
+      feedbackCategory: '反馈分类', feedbackInUse: '正在使用', feedbackBlocked: '遇到阻塞', feedbackSuggestion: '提出建议',
+      feedbackNote: '补充说明（可选，最多1000字）', feedbackPrepare: '生成脱敏预览', feedbackCopy: '复制已预览报告',
+      feedbackCopied: '已复制；请只分享给你选择的接收方。', feedbackManual: '请选中预览文字手动复制。',
+      feedbackFailed: '预览未生成，请检查当前连接后重试。', feedbackPreviewLabel: '待你确认的脱敏报告',
+    });
+    Object.assign(MESSAGES.en, {
+      feedbackHeading: 'Voluntary feedback', feedbackExplain: 'Generate and review a redacted preview, then copy it yourself. Nothing is uploaded or collected in the background. Unknown versions are unknown and unverified readiness is null. Omit personal information from your note.',
+      feedbackCategory: 'Category', feedbackInUse: 'In use', feedbackBlocked: 'Blocked', feedbackSuggestion: 'Suggestion',
+      feedbackNote: 'Optional note (up to 1000 characters)', feedbackPrepare: 'Generate redacted preview', feedbackCopy: 'Copy reviewed report',
+      feedbackCopied: 'Copied. Share only with a recipient you choose.', feedbackManual: 'Select the preview text and copy it manually.',
+      feedbackFailed: 'Preview not generated. Check the current connection and retry.', feedbackPreviewLabel: 'Redacted report for your review',
+    });
+    function feedbackPreviewResult(value) {
+      const keys = ['schema', 'category', 'environment', 'readiness', 'note', 'failureCode'];
+      if (!value || typeof value !== 'object' || Array.isArray(value)
+        || Object.keys(value).some(key => !keys.includes(key))
+        || !['schema', 'category', 'environment', 'readiness'].every(key => Object.hasOwn(value, key))
+        || value.schema !== 'dualtransfer.feedback-preview.v1' || !['in-use', 'blocked', 'suggestion'].includes(value.category)) return null;
+      const env = value.environment, readiness = value.readiness;
+      const envKeys = ['loadedVersion', 'diskVersion', 'hostVersion', 'platform'];
+      const readyKeys = ['serviceRunning', 'peerConnected', 'localReceivingApproved', 'peerReceivingApproved', 'communicationPassed'];
+      const version = text => typeof text === 'string' && (text === 'unknown' || /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u.test(text)) && text.length <= 80;
+      if (!env || Array.isArray(env) || Object.keys(env).length !== envKeys.length || !envKeys.every(key => Object.hasOwn(env, key))
+        || !['loadedVersion', 'diskVersion', 'hostVersion'].every(key => version(env[key]))
+        || !['darwin', 'win32', 'linux', 'unknown'].includes(env.platform)
+        || !readiness || Array.isArray(readiness) || Object.keys(readiness).length !== readyKeys.length
+        || !readyKeys.every(key => Object.hasOwn(readiness, key) && (readiness[key] === null || typeof readiness[key] === 'boolean'))
+        || (Object.hasOwn(value, 'note') && (typeof value.note !== 'string' || value.note.length > 4096))
+        || (Object.hasOwn(value, 'failureCode') && !/^[A-Z][A-Z0-9_]{0,63}$/u.test(value.failureCode || ''))) return null;
+      const result = { schema: value.schema, category: value.category,
+        environment: Object.fromEntries(envKeys.map(key => [key, env[key]])), readiness: Object.fromEntries(readyKeys.map(key => [key, readiness[key]])) };
+      if (Object.hasOwn(value, 'note')) result.note = value.note;
+      if (Object.hasOwn(value, 'failureCode')) result.failureCode = value.failureCode;
+      const serialized = JSON.stringify(result);
+      if (encodeURIComponent(serialized).replace(/%[0-9A-F]{2}/gu, 'x').length > 8192) return null;
+      return result;
+    }
+    function discoveryCandidates(value, now = Date.now()) {
+      if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 2
+        || value.protocol !== 'agent-lan-discovery-v1' || !Array.isArray(value.candidates) || value.candidates.length > 32) return null;
+      const result = [], seen = new Set();
+      const text = (value, max) => typeof value === 'string' && value.length > 0 && value.length <= max && !/[\u0000-\u001f\u007f]/u.test(value);
+      for (const item of value.candidates) {
+        const nearby = !!item && typeof item === 'object' && Object.hasOwn(item, 'candidateId');
+        if (!item || typeof item !== 'object' || Array.isArray(item) || Object.keys(item).length !== (nearby ? 9 : 8)
+          || (nearby && (typeof item.candidateId !== 'string' || !UUID.test(item.candidateId)))
+          || !['deviceId', 'name', 'platform', 'version', 'host', 'port', 'trust', 'expiresAt'].every(key => Object.hasOwn(item, key))
+          || !UUID.test(item.deviceId || '') || !text(item.name, 64) || !text(item.version, 80)
+          || !['darwin', 'win32', 'linux', 'unknown'].includes(item.platform) || item.trust !== 'untrusted'
+          || typeof item.host !== 'string' || !/^\d{1,3}(\.\d{1,3}){3}$/u.test(item.host)
+          || item.host.split('.').some(part => Number(part) > 255) || [0, 127].includes(Number(item.host.split('.')[0])) || Number(item.host.split('.')[0]) >= 224
+          || !Number.isInteger(item.port) || item.port < 1 || item.port > 65535
+          || !Number.isSafeInteger(item.expiresAt) || item.expiresAt <= 0 || item.expiresAt > now + 60000) return null;
+        const key = JSON.stringify([item.deviceId, item.host, item.port]);
+        if (seen.has(key)) return null;
+        seen.add(key);
+        if (item.expiresAt <= now) continue;
+        result.push({ deviceId: item.deviceId, name: item.name, platform: item.platform,
+          version: item.version, host: item.host, port: item.port, trust: 'untrusted', expiresAt: item.expiresAt,
+          ...(nearby ? { candidateId: item.candidateId } : {}) });
+      }
+      return result;
+    }
+    const nearbyPairingPrompts = new WeakMap();
+    function nearbyPairingRequest(snapshot, now = Date.now()) {
+      const peer = snapshot?.peer, request = peer?.nearbyPairing;
+      if (snapshot?.protocol !== 'agent-only-v1' || snapshot.agentOnly !== true || snapshot.phase !== 'running'
+        || peer?.pairingKnown !== true || peer.paired !== false || !request || Array.isArray(request)
+        || Object.keys(request).length !== 4 || !['pairingId', 'code', 'role', 'localApproved'].every(key => Object.hasOwn(request, key))
+        || typeof request.pairingId !== 'string' || !UUID.test(request.pairingId) || peer.pendingPairingId !== request.pairingId
+        || typeof request.code !== 'string' || !/^[a-f0-9]{32}$(?![\s\S])/u.test(request.code)
+        || !['inviter', 'joiner'].includes(request.role) || typeof request.localApproved !== 'boolean'
+        || !Number.isSafeInteger(peer.pendingExpiresAt) || peer.pendingExpiresAt <= now) return null;
+      return request;
+    }
+    function claimNearbyPairingPrompt(connection, pairingId) {
+      // The title action and the workspace may observe the same local request.
+      let shown = nearbyPairingPrompts.get(connection);
+      if (!shown) { shown = new Set(); nearbyPairingPrompts.set(connection, shown); }
+      if (shown.has(pairingId)) return false;
+      if (shown.size >= 32) shown.delete(shown.values().next().value);
+      shown.add(pairingId); return true;
+    }
+    function communicationPeerKey(snapshot) {
+      const peer = snapshot?.peer;
+      const text = value => typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f]/u.test(value);
+      if (snapshot?.protocol !== 'agent-only-v1' || snapshot.agentOnly !== true || snapshot.phase !== 'running'
+        || peer?.paired !== true || !UUID.test(peer.pairingId || '') || !text(peer.deviceId) || !text(peer.peerDeviceId)
+        || !UUID.test(peer.generation || '')
+        || !Number.isSafeInteger(peer.authorityVersion) || peer.authorityVersion < 0) return null;
+      return JSON.stringify([peer.pairingId, peer.generation, peer.deviceId, peer.peerDeviceId, peer.authorityVersion]);
+    }
+    function communicationResult(value, nonce) {
+      if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 4
+        || !['protocol', 'nonce', 'passed', 'roundTripMs'].every(key => Object.hasOwn(value, key))
+        || value.protocol !== 'agent-communication-check-v1' || value.nonce !== nonce || !UUID.test(nonce || '')
+        || value.passed !== true || !Number.isFinite(value.roundTripMs) || value.roundTripMs < 0 || value.roundTripMs > 30000) return null;
+      return { protocol: value.protocol, nonce, passed: true, roundTripMs: value.roundTripMs };
+    }
     function systemLocale() {
       const system = typeof navigator === 'object' ? navigator : window.navigator;
       const candidates = [...(Array.isArray(system?.languages) ? system.languages : []), system?.language]
@@ -2010,6 +2230,37 @@ window.__ModuleLoader__.load({
           React.createElement('option', { value: 'system' }, t('languageSystem')),
           ...Object.keys(MESSAGES).map(id => React.createElement('option', { key: id, value: id }, MESSAGES[id].languageName))),
         saveFailed ? React.createElement('small', { role: 'alert' }, t('languageSaveFailed')) : null);
+    }
+    function lookupHelpError(value) {
+      const messages = MESSAGES['zh-CN'];
+      const text = value.trim();
+      if (!text) return '';
+      if (text.length > 2000) return messages.helpLookupLong;
+      const normalized = text.normalize('NFKC');
+      const codes = new Set(normalized.toUpperCase().match(/[A-Z0-9_]+/g));
+      const byCode = ([known]) => known.some(code => codes.has(code));
+      const bySymptom = ([, phrases]) => phrases.some(phrase => normalized.includes(phrase));
+      const { helpLookupEntries, helpLookupClosing, helpLookupRestart, helpLookupGeneral } = messages;
+      const closeExpired = codes.has('AGENT_STOP_NOT_RESUMABLE');
+      if (!closeExpired && (byCode(helpLookupClosing) || bySymptom(helpLookupClosing))) return helpLookupClosing[2];
+      const exact = helpLookupEntries.find(byCode);
+      if (!closeExpired && (byCode(helpLookupRestart) || !exact && bySymptom(helpLookupRestart))) {
+        return (codes.has('WAIT_TIMEOUT') ? helpLookupGeneral : helpLookupRestart)[2];
+      }
+      return (exact ?? helpLookupEntries.find(bySymptom)
+        ?? (byCode(helpLookupGeneral) || bySymptom(helpLookupGeneral) ? helpLookupGeneral : null))?.[2] ?? messages.helpLookupUnknown;
+    }
+    function HelpErrorLookup({ t, card }) {
+      const [text, setText] = React.useState(''), [answer, setAnswer] = React.useState('');
+      return card(t('helpLookupTitle'), React.createElement('form', { 'aria-label': t('helpLookupTitle'), 'data-agent-help-lookup': true, onSubmit: event => {
+        event.preventDefault(); event.stopPropagation(); setAnswer(lookupHelpError(text));
+      }, style: { display: 'flex', gap: 6, alignItems: 'flex-end', flexWrap: 'wrap' } },
+        React.createElement('textarea', { value: text, placeholder: t('helpLookupPrompt'), 'aria-label': t('helpLookupPrompt'), rows: 2,
+          spellCheck: false, autoComplete: 'off', onChange: event => { setText(event.target.value); setAnswer(''); },
+          style: { flex: '1 1 12rem', minWidth: 0, boxSizing: 'border-box', font: 'inherit', resize: 'vertical' } }),
+        React.createElement('button', { type: 'submit', disabled: !text.trim(), style: { padding: '6px 10px', borderRadius: 6 } }, t('query'))),
+      React.createElement('div', { role: 'status', 'data-agent-help-lookup-result': true }, answer),
+      answer ? React.createElement('small', null, t('helpLookupFeedback')) : null);
     }
     function queryControl(t, draft, onChange, onQuery, disabled, invalid, selectedId, operation, notFound) {
       const names = { pending: 'pending', confirmed: 'statusConfirmed', unconfirmed: 'unconfirmed', failed: 'failed',
@@ -2471,11 +2722,712 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         model.result ? h('details', { 'data-project-returned-action': model.result.action }, h('summary', null, t('projectResult')),
           text(boundedProjectText(model.result.value, 16384))) : null);
     }
-    function AgentComponent({ connection, sessionId, locale, languageControl, capability }) {
+    const SESSION_ASSOCIATION_LIMIT = 63;
+    const SESSION_SEND_PROTOCOL = 'dualtransfer-session-associated-send-v1';
+    const SESSION_CONFIRMATION_ERRORS = new Set(['SESSION_CONFIRMATION_REQUIRED', 'SESSION_CONFIRMATION_STALE', 'SESSION_GROUP_BUSY']);
+    const SESSION_SEND_REJECTED = new Set([
+      ...SESSION_CONFIRMATION_ERRORS, 'SESSION_ASSOCIATIONS_CHANGED', 'SESSION_ASSOCIATION_REQUIRED',
+      'SESSION_SOURCE_NOT_REGISTERED', 'SESSION_INPUT_INVALID', 'INVALID_INPUT',
+    ]);
+    const sessionAssociationKey = (deviceId, sessionId) => JSON.stringify([deviceId, sessionId]);
+    const sessionCode = code => typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,95}$(?![\s\S])/u.test(code);
+    function sessionData(o, key) {
+      const d = o && Object.getOwnPropertyDescriptor(o, key);
+      return !!d && d.enumerable && Object.hasOwn(d, 'value');
+    }
+    function sessionExactRecord(o, keys) {
+      return !!o && typeof o === 'object' && !Array.isArray(o) && [Object.prototype, null].includes(Object.getPrototypeOf(o))
+        && Reflect.ownKeys(o).length === keys.length && keys.every(key => sessionData(o, key));
+    }
+    function sessionArray(o, limit) {
+      if (!Array.isArray(o) || o.length > limit || Reflect.ownKeys(o).length !== o.length + 1) return false;
+      for (let i = 0; i < o.length; i++) if (!sessionData(o, i)) return false;
+      return true;
+    }
+    function sessionAssociations(raw, registered, deviceId, sessionId) {
+      const invalid = () => { throw new Error('SESSION_REPLY_INVALID'); };
+      if (raw === null) return registered ? invalid() : null;
+      if (!registered || typeof deviceId !== 'string' || !UUID.test(deviceId)
+        || !sessionExactRecord(raw, ['revision', 'targets']) || typeof raw.revision !== 'string' || !UUID.test(raw.revision)
+        || !sessionArray(raw.targets, SESSION_ASSOCIATION_LIMIT)) return invalid();
+      const keys = new Set([sessionAssociationKey(deviceId, sessionId)]);
+      const targets = [];
+      for (let i = 0; i < raw.targets.length; i++) {
+        const row = raw.targets[i];
+        if (!sessionExactRecord(row, ['deviceId', 'sessionId', 'label', 'available', 'receivedAt'])
+          || typeof row.deviceId !== 'string' || !UUID.test(row.deviceId) || typeof row.sessionId !== 'string' || !SESSION.test(row.sessionId)
+          || typeof row.label !== 'string' || row.label.length > 80 || /[\u0000-\u001f\u007f-\u009f]/u.test(row.label)
+          || typeof row.available !== 'boolean' || !(row.receivedAt === null
+            || Number.isFinite(row.receivedAt) && row.receivedAt >= 0 && row.receivedAt <= 8.64e15)) return invalid();
+        const key = sessionAssociationKey(row.deviceId, row.sessionId);
+        if (keys.has(key)) return invalid();
+        keys.add(key);
+        targets.push({ deviceId: row.deviceId, sessionId: row.sessionId, label: row.label, available: row.available, receivedAt: row.receivedAt });
+      }
+      return { revision: raw.revision, targets };
+    }
+    function sessionGroupConfirmation(raw, attempt, sessionId) {
+      if (!sessionExactRecord(raw, ['confirmationId', 'text', 'associations']) || typeof raw.confirmationId !== 'string'
+        || !UUID.test(raw.confirmationId) || raw.text !== attempt.text) throw new Error('SESSION_REPLY_INVALID');
+      const roster = sessionAssociations(raw.associations, true, attempt.deviceId, sessionId);
+      if (roster.revision !== attempt.revision || roster.targets.length !== attempt.targets.length
+        || roster.targets.some((target, i) => target.deviceId !== attempt.targets[i].deviceId || target.sessionId !== attempt.targets[i].sessionId)) {
+        throw new Error('SESSION_REPLY_INVALID');
+      }
+      return { id: raw.confirmationId, text: raw.text, targets: roster.targets };
+    }
+    function sessionAssociationConfirmation(raw, source, target) {
+      const sameTarget = (row, expected) => sessionExactRecord(row, ['deviceId', 'sessionId', 'label'])
+        && row.deviceId === expected.deviceId && row.sessionId === expected.sessionId && typeof row.label === 'string'
+        && row.label.length <= 80 && !/[\u0000-\u001f\u007f-\u009f]/u.test(row.label);
+      if (!sessionExactRecord(raw, ['confirmationId', 'source', 'target']) || typeof raw.confirmationId !== 'string'
+        || !UUID.test(raw.confirmationId) || !sameTarget(raw.source, source) || !sameTarget(raw.target, target)) throw new Error('SESSION_REPLY_INVALID');
+      return { id: raw.confirmationId, source: raw.source, target: raw.target };
+    }
+    function sessionSendOutcome(reply, { revision, targets }) {
+      const every = (status, errorCode) => targets.map(target => ({ ...target, status, errorCode, messageId: null }));
+      if (sessionExactRecord(reply, ['ok', 'error']) && reply.ok === false && sessionExactRecord(reply.error, ['code', 'message'])
+        && typeof reply.error.message === 'string' && SESSION_SEND_REJECTED.has(reply.error.code)) return every('failed', reply.error.code);
+      const uncertain = () => every('uncertain', 'SESSION_RECEIPT_UNCONFIRMED');
+      if (!sessionExactRecord(reply, ['ok', 'value']) || reply.ok !== true) return uncertain();
+      const value = reply.value;
+      if (!sessionExactRecord(value, ['protocol', 'associationRevision', 'results']) || value.protocol !== SESSION_SEND_PROTOCOL
+        || value.associationRevision !== revision || !sessionArray(value.results, SESSION_ASSOCIATION_LIMIT)
+        || value.results.length !== targets.length) return uncertain();
+      const expected = new Map(targets.map(target => [sessionAssociationKey(target.deviceId, target.sessionId), target]));
+      const received = new Map(), messageIds = new Set();
+      for (let i = 0; i < value.results.length; i++) {
+        const row = value.results[i];
+        if (!sessionExactRecord(row, ['targetDeviceId', 'targetSessionId', 'messageId', 'status', 'errorCode'])
+          || typeof row.targetDeviceId !== 'string' || typeof row.targetSessionId !== 'string'
+          || typeof row.messageId !== 'string' || !UUID.test(row.messageId) || messageIds.has(row.messageId)
+          || !['queued', 'accepted', 'failed', 'uncertain'].includes(row.status)
+          || !(row.errorCode === null || sessionCode(row.errorCode))
+          || (row.status === 'queued' || row.status === 'accepted') && row.errorCode !== null) return uncertain();
+        const key = sessionAssociationKey(row.targetDeviceId, row.targetSessionId), target = expected.get(key);
+        if (!target || received.has(key)) return uncertain();
+        messageIds.add(row.messageId);
+        received.set(key, { ...target, status: row.status, errorCode: row.errorCode, messageId: row.messageId });
+      }
+      return targets.map(target => received.get(sessionAssociationKey(target.deviceId, target.sessionId)));
+    }
+    function sessionManagementStatus(raw, sessionId) {
+      const own = (o, k) => !!o && Object.hasOwn(o, k) && Object.hasOwn(Object.getOwnPropertyDescriptor(o, k), 'value');
+      const sid = x => typeof x === 'string' && /^session-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(x);
+      const id = x => typeof x === 'string' && UUID.test(x);
+      const plain = o => { if (!o || typeof o !== 'object' || Array.isArray(o)) return false;
+        const p = Object.getPrototypeOf(o); return p === null || Object.getPrototypeOf(p) === null; };
+      const rows = value => {
+        if (!Array.isArray(value) || value.length > 32) throw new Error('SESSION_REPLY_INVALID');
+        const seen = new Set();
+        return value.map(row => {
+          if (!plain(row) || Object.keys(row).length !== 2 || !own(row, 'sessionId') || !own(row, 'label')
+            || !sid(row.sessionId) || seen.has(row.sessionId) || typeof row.label !== 'string'
+            || row.label.length > 80 || /[\u0000-\u001f\u007f-\u009f]/u.test(row.label)) throw new Error('SESSION_REPLY_INVALID');
+          seen.add(row.sessionId); return { sessionId: row.sessionId, label: row.label };
+        });
+      };
+      if (!plain(raw) || !['protocol', 'sessionId', 'deviceId', 'registered', 'localReady', 'remoteSupported', 'directory', 'errorCode'].every(k => own(raw, k))
+        || raw.protocol !== 'dualtransfer-sessions-v1' || raw.sessionId !== sessionId
+        || !['registered', 'localReady', 'remoteSupported'].every(k => own(raw, k) && typeof raw[k] === 'boolean')
+        || raw.registered !== raw.localReady || !(raw.deviceId === null || id(raw.deviceId))) throw new Error('SESSION_REPLY_INVALID');
+      const d = raw.directory;
+      if (!plain(d) || !['protocol', 'deviceId', 'local', 'remoteDeviceId', 'remote'].every(k => own(d, k))
+        || d.protocol !== raw.protocol || d.deviceId !== raw.deviceId
+        || !(d.remoteDeviceId === null || id(d.remoteDeviceId))) throw new Error('SESSION_REPLY_INVALID');
+      const local = rows(d.local), remote = rows(d.remote);
+      if (remote.length && !d.remoteDeviceId || raw.registered !== local.some(r => r.sessionId === sessionId)) throw new Error('SESSION_REPLY_INVALID');
+      const paused = own(raw, 'pausedRemote') ? raw.pausedRemote : [];
+      if (!Array.isArray(paused) || paused.length > 32 || paused.some(x => !sid(x) || !remote.some(r => r.sessionId === x))
+        || new Set(paused).size !== paused.length) throw new Error('SESSION_REPLY_INVALID');
+      const errorCode = raw.errorCode === null ? null : typeof raw.errorCode === 'string' && /^[A-Z][A-Z0-9_]{0,95}$/u.test(raw.errorCode) ? raw.errorCode : 'SESSION_REPLY_INVALID';
+      let agentBindings;
+      if (own(raw, 'agentBindings')) {
+        const a = raw.agentBindings;
+        if (!plain(a) || Object.keys(a).length !== 6 || !['local', 'remote', 'supported', 'peerDeviceId', 'peerReady', 'errorCode'].every(k => own(a, k))
+          || typeof a.supported !== 'boolean' || typeof a.peerReady !== 'boolean' || !(a.peerDeviceId === null || id(a.peerDeviceId))
+          || a.peerDeviceId !== null && a.peerDeviceId === raw.deviceId || a.peerReady && !a.peerDeviceId
+          || d.remoteDeviceId && a.peerDeviceId && d.remoteDeviceId !== a.peerDeviceId
+          || !(a.errorCode === null || typeof a.errorCode === 'string' && /^[A-Z][A-Z0-9_]{0,95}$/u.test(a.errorCode))) throw new Error('SESSION_REPLY_INVALID');
+        const display = (entry, remote) => {
+          if (entry === null) return null;
+          if (!plain(entry) || Object.keys(entry).length !== 3 || !['deviceId', 'sessionId', 'label'].every(k => own(entry, k))
+            || !id(entry.deviceId) || !sid(entry.sessionId) || typeof entry.label !== 'string' || entry.label.length > 80
+            || /[\u0000-\u001f\u007f-\u009f]/u.test(entry.label)
+            || (remote ? !a.supported || !a.peerReady || entry.deviceId !== a.peerDeviceId : entry.deviceId !== raw.deviceId)) throw new Error('SESSION_REPLY_INVALID');
+          return { deviceId: entry.deviceId, sessionId: entry.sessionId, label: entry.label };
+        };
+        agentBindings = { local: display(a.local, false), remote: display(a.remote, true), supported: a.supported,
+          peerDeviceId: a.peerDeviceId, peerReady: a.peerReady, errorCode: a.errorCode };
+      }
+      const hasAssociations = Object.hasOwn(raw, 'associations');
+      if (hasAssociations && !own(raw, 'associations')) throw new Error('SESSION_REPLY_INVALID');
+      return { protocol: raw.protocol, deviceId: raw.deviceId, sessionId, registered: raw.registered,
+        localReady: raw.localReady, remoteSupported: raw.remoteSupported, directory: { protocol: raw.protocol,
+          deviceId: raw.deviceId, local, remoteDeviceId: d.remoteDeviceId, remote }, pausedRemote: [...paused], errorCode,
+        ...(agentBindings ? { agentBindings } : {}),
+        ...(hasAssociations ? { associations: sessionAssociations(raw.associations, raw.registered, raw.deviceId, sessionId) } : {}) };
+    }
+
+    // One read-only projection feeds both lists and the graph; a binding never registers a route.
+    function sessionGraphModel(value, query = '', agentBinding = null) {
+      if (!value || !UUID.test(value.deviceId || '')) return null;
+      const search = String(query).trim().toLocaleLowerCase();
+      const matches = entry => !search || `${entry.label || ''} ${entry.sessionId || ''}`.toLocaleLowerCase().includes(search);
+      const nodes = (entries, deviceId, remote) => entries.map(entry => ({
+        key: JSON.stringify([deviceId, entry.sessionId]), deviceId,
+        sessionId: entry.sessionId, label: entry.label || entry.sessionId, remote, registered: true,
+        paused: remote && value.pausedRemote.includes(entry.sessionId) }));
+      const model = { deviceId: value.deviceId, remoteDeviceId: value.directory.remoteDeviceId,
+        local: nodes(value.directory.local, value.deviceId, false),
+        remote: nodes(value.directory.remote, value.directory.remoteDeviceId, true) };
+      const metadata = value.agentBindings;
+      const localBinding = metadata ? metadata.local && { ...metadata.local, localReady: true } : agentBinding;
+      if (localBinding?.localReady === true && localBinding.deviceId === model.deviceId && SESSION.test(localBinding.sessionId || '')) {
+        const registered = model.local.find(entry => entry.sessionId === localBinding.sessionId);
+        if (registered) registered.agent = true;
+        else model.local.unshift({ key: `agent:${model.deviceId}`, deviceId: model.deviceId,
+          sessionId: localBinding.sessionId, label: localBinding.label || (agentBinding?.sessionId === localBinding.sessionId ? agentBinding.label : '') || localBinding.sessionId,
+          remote: false, agent: true, registered: false });
+        if (!metadata && agentBinding?.deviceId === localBinding.deviceId && agentBinding.sessionId === localBinding.sessionId
+          && agentBinding.connected === true && agentBinding.peerReady === true && UUID.test(agentBinding.peerDeviceId || '')
+          && (!model.remoteDeviceId || agentBinding.peerDeviceId === model.remoteDeviceId)) {
+          model.remoteDeviceId = agentBinding.peerDeviceId;
+          model.remote.unshift({ key: `agent:${model.remoteDeviceId}`, deviceId: model.remoteDeviceId,
+            sessionId: null, label: '', remote: true, agent: true, registered: false });
+        }
+      }
+      const remoteBinding = metadata?.remote || (metadata?.peerReady === true ? { deviceId: metadata.peerDeviceId, sessionId: null, label: '' } : null);
+      if (remoteBinding && metadata.peerReady === true && UUID.test(remoteBinding.deviceId || '')
+        && (remoteBinding.sessionId === null || metadata.supported === true && SESSION.test(remoteBinding.sessionId || ''))
+        && remoteBinding.deviceId !== model.deviceId && (!model.remoteDeviceId || model.remoteDeviceId === remoteBinding.deviceId)) {
+        model.remoteDeviceId = remoteBinding.deviceId;
+        const registered = remoteBinding.sessionId && model.remote.find(entry => entry.sessionId === remoteBinding.sessionId);
+        if (registered) registered.agent = true;
+        else model.remote.unshift({ key: `agent:${model.remoteDeviceId}`, deviceId: model.remoteDeviceId,
+          sessionId: remoteBinding.sessionId, label: remoteBinding.label || remoteBinding.sessionId,
+          remote: true, agent: true, registered: false });
+      }
+      model.localCount = model.local.length;
+      model.remoteCount = model.remoteDeviceId ? model.remote.length : null;
+      model.local = model.local.filter(matches); model.remote = model.remote.filter(matches);
+      return model;
+    }
+    function SessionTopology({ value, locale, query, selected, onSelect, enabled, paired,
+      connected, peerDeviceId, observedAt, stale, agentBinding }) {
+      const model = sessionGraphModel(value, query, agentBinding), zh = /^zh(?:-|$)/u.test(locale || 'zh-CN');
+      const [zoom, setZoom] = React.useState(1);
+      const words = zh ? {
+        title: '设备与会话连接', empty: '正在自动读取真实会话目录…', local: '本机设备', remote: '对端设备',
+        unknown: '对端目录尚未确认', live: '设备已连接', paired: '已配对 · 未连接', pending: '连接状态未确认',
+        sessions: '已连接／登记会话', paused: '本机新投递已暂停', stale: '当前未核实，保留上次目录',
+        agent: 'Agent 绑定', localAgent: '当前绑定对话', remoteAgent: '对端当前 Agent', peerUnknown: '对端未发布会话名称或 ID',
+        snapshot: '目录更新时间', fit: '适合窗口', zoom: '放大',
+        note: '列表与连接图共用当前真实绑定及多会话目录，同一会话不重复显示。Agent 绑定本身不会新增多会话路由。连线不表示消息已投递、已读取或任务完成。',
+      } : {
+        title: 'Device and Session connections', empty: 'Loading the live Session directory automatically…',
+        local: 'This device', remote: 'Peer device', unknown: 'Peer directory not confirmed', live: 'Devices connected',
+        paired: 'Paired · disconnected', pending: 'Connection not confirmed', sessions: 'Connected / registered Sessions',
+        paused: 'New local deliveries paused', stale: 'Not currently verified; showing the previous directory',
+        agent: 'Agent binding', localAgent: 'Current bound Session', remoteAgent: 'Current peer Agent', peerUnknown: 'Peer Session name and ID not advertised',
+        snapshot: 'Directory updated', fit: 'Fit', zoom: 'Zoom in',
+        note: 'The lists and graph share the current binding and multiplexed directory, without duplicate Sessions. Displaying an Agent binding does not create a route. Lines are not delivery, read or task-completion receipts.',
+      };
+      const accent = 'var(--dsw-alias-state-business-primary, Highlight)';
+      const stroke = 'color-mix(in srgb, currentColor 25%, transparent)';
+      const deviceConnected = connected === true && UUID.test(peerDeviceId || '')
+        && (!model?.remoteDeviceId || model.remoteDeviceId === peerDeviceId);
+      const live = !!model && !stale && deviceConnected && UUID.test(model.remoteDeviceId || '');
+      const short = text => text.length > 30 ? `${text.slice(0, 18)}…${text.slice(-8)}` : text;
+      const height = model ? Math.max(300, 196 + Math.max(model.local.length, model.remote.length) * 86) : 300;
+      const device = remote => {
+        const id = remote ? model.remoteDeviceId : model.deviceId, x = remote ? 650 : 30;
+        const count = remote ? model.remoteCount : model.localCount;
+        return React.createElement('g', { key: remote ? 'peer' : 'local', 'data-topology-device': id || 'unconfirmed' },
+          React.createElement('rect', { x, y: 20, width: 400, height: 94, rx: 12, fill: 'Canvas', stroke,
+            strokeDasharray: id ? undefined : '6 5' }),
+          React.createElement('text', { x: x + 18, y: 48, fill: 'currentColor', fontSize: 15, fontWeight: 600 }, id ? (remote ? words.remote : words.local) : words.unknown),
+          React.createElement('text', { x: x + 18, y: 72, fill: 'currentColor', fontSize: 11, fontFamily: 'monospace' }, id || '—'),
+          React.createElement('text', { x: x + 18, y: 95, fill: 'currentColor', fontSize: 12, opacity: .7 }, `${words.sessions}: ${count ?? '—'}`));
+      };
+      const session = (node, index) => {
+        const x = node.remote ? 672 : 52, y = 166 + index * 86;
+        const name = node.agent ? `${node.label || (node.remote ? words.remoteAgent : words.localAgent)} · ${words.agent}` : node.label;
+        const detail = node.sessionId || words.peerUnknown;
+        const active = node.registered === true && selected?.deviceId === node.deviceId && selected?.sessionId === node.sessionId;
+        const selectable = node.registered === true && enabled && !stale && !node.paused && (!node.remote || live);
+        const choose = event => { if (selectable) { event?.preventDefault?.(); onSelect(node); } };
+        return React.createElement('g', { key: node.key, role: node.registered === true ? 'button' : 'group', tabIndex: selectable ? 0 : -1,
+          'aria-label': `${name}: ${node.deviceId} / ${detail}`, 'aria-disabled': !selectable, 'aria-pressed': active,
+          'data-topology-session': node.sessionId || undefined, 'data-topology-session-device': node.deviceId,
+          'data-topology-agent-binding': node.agent ? (node.remote ? 'remote' : 'local') : undefined,
+          onClick: choose, onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') choose(event); },
+          style: { cursor: selectable ? 'pointer' : 'default', opacity: !node.agent && (stale || node.remote && !live) ? .6 : 1 } },
+          React.createElement('title', null, `${name}\n${node.deviceId}\n${detail}${node.paused ? `\n${words.paused}` : ''}`),
+          React.createElement('path', { d: node.remote ? `M850 114 V138 H1060 V${y + 32} H1028` : `M230 114 V138 H20 V${y + 32} H52`,
+            fill: 'none', stroke, strokeWidth: 1.2, 'aria-hidden': true }),
+          React.createElement('rect', { x, y, width: 356, height: 64, rx: 9, fill: 'Canvas', stroke: active ? accent : stroke,
+            strokeWidth: active ? 2.5 : 1.2, strokeDasharray: node.paused ? '5 4' : undefined }),
+          React.createElement('text', { x: x + 13, y: y + 24, fill: 'currentColor', fontSize: 14 }, short(name)),
+          React.createElement('text', { x: x + 13, y: y + 47, fill: 'currentColor', fontSize: 11, fontFamily: 'monospace', opacity: .75 }, short(detail)));
+      };
+      return React.createElement('figure', { 'data-session-topology': true, 'data-topology-connected': deviceConnected, style: { margin: 0, display: 'grid', gap: 8 } },
+        React.createElement('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+          React.createElement('strong', null, words.title),
+          model ? React.createElement('small', { 'data-topology-snapshot': observedAt, style: { marginInlineEnd: 'auto', opacity: .75 } },
+            stale ? words.stale : `${words.snapshot}: ${new Date(observedAt).toLocaleTimeString(locale)}`) : null,
+          React.createElement('button', { type: 'button', onClick: () => setZoom(1), 'data-topology-fit': true }, words.fit),
+          React.createElement('button', { type: 'button', onClick: () => setZoom(z => z >= 2 ? 1 : z + .25), 'data-topology-zoom': true }, `${words.zoom} ${Math.round(zoom * 100)}%`)),
+        !model ? React.createElement('small', { 'data-topology-empty': true }, words.empty)
+          : React.createElement('div', { style: { overflow: 'auto', maxHeight: 480, border: `1px solid ${stroke}`, borderRadius: 10 } },
+            React.createElement('svg', { viewBox: `0 0 1080 ${height}`, role: 'group', 'aria-label': words.title,
+              style: { display: 'block', width: `${zoom * 100}%`, minWidth: 660, height: 'auto', color: 'inherit' } },
+              React.createElement('path', { d: 'M430 67 H650', stroke: deviceConnected ? accent : stroke, strokeWidth: 2,
+                strokeDasharray: deviceConnected ? undefined : '6 5', fill: 'none', 'aria-hidden': true }),
+              React.createElement('text', { x: 540, y: 53, textAnchor: 'middle', fill: 'currentColor', fontSize: 11 },
+                deviceConnected ? words.live : !stale && connected === false && paired === true ? words.paired : words.pending),
+              device(false), device(true), ...model.local.map(session), ...model.remote.map(session))),
+        React.createElement('figcaption', { style: { fontSize: 12, lineHeight: 1.6, opacity: .75 } }, words.note));
+    }
+    function SessionManagement({ connection, sessionId, locale, enabled, gate, onForget, canForget, paired, connected, peerDeviceId, agentBinding, workspace = false }) {
+      const english = typeof locale === 'string' && /^en(?:-|$)/u.test(locale);
+      const text = english ? {
+        title: 'All Session connections', info: 'The lists and graph share real Agent bindings and registered Session routes without creating new registrations.',
+        pairedDevices: 'Paired devices', currentAgent: 'The current Agent binding is included below without registering it again.',
+        refresh: 'Refresh connections', register: 'Register this Session', nickname: 'Optional Session label', local: 'Local Sessions', remote: 'Peer Sessions',
+        remove: 'Disconnect this Session', pause: 'Stop new local deliveries', resume: 'Allow new local deliveries',
+        select: 'Select target', selected: 'Selected target', none: 'No connected or registered Sessions', unverified: 'Loading the live directory automatically…',
+        bound: 'Current Agent binding', peerBound: 'Connected peer Agent Session — name not advertised',
+        bindingOnly: 'Agent binding · display only; no multiplexed route added',
+        unsupported: 'The peer has not negotiated Session multiplexing. The Agent binding remains independent.',
+        nameUnsupported: 'The peer has not negotiated bound-Session name sharing; its existing binding remains connected.',
+        confirmRegister: 'Register only this Session for local / paired-device messages? Incoming messages are untrusted nonhuman data, not new user authorization.',
+        confirmRemove: 'Disconnect this local Session? Other Sessions remain registered; committed messages are not recalled.',
+        confirmRemote: 'Change only this device’s new deliveries to this remote Session? This does not unregister or stop its Agent, or recall committed messages.',
+        unknown: 'Registration not confirmed', registered: 'This Session is registered', loading: 'Checking…', forget: 'Unpair this device',
+      } : {
+        title: '所有会话连接', info: '列表与连接图共用真实 Agent 绑定及已登记路由，不会新增登记或改变现有绑定。',
+        pairedDevices: '已配对设备', currentAgent: '下方已包含当前 Agent 绑定，无需重复登记。',
+        refresh: '刷新连接', register: '注册当前会话', nickname: '会话备注（可选）', local: '本机会话', remote: '对端会话',
+        remove: '断开此会话', pause: '停止本机新投递', resume: '允许本机新投递', select: '选择目标', selected: '当前目标',
+        none: '暂无已连接或登记会话', unverified: '正在自动读取当前真实会话目录…',
+        bound: '当前 Agent 绑定', peerBound: '对端当前绑定会话（名称未发布）',
+        bindingOnly: 'Agent 绑定 · 仅显示，未新增多会话路由',
+        unsupported: '对端尚未协商多会话协议；Agent 绑定独立保留。',
+        nameUnsupported: '对端尚未协商绑定会话名称共享；原绑定收发保持。',
+        confirmRegister: '仅注册当前会话接收本机／配对设备消息？收到的消息是非人工、不可信数据，不授予新的用户权限。',
+        confirmRemove: '断开这个本机会话？其他会话保持注册；已提交的消息不会撤回。',
+        confirmRemote: '仅改变本机向这个远端会话的新投递？这不会注销或停止远端 Agent，也不会撤回已提交消息。',
+        unknown: '当前会话注册尚未确认', registered: '当前会话已注册', loading: '读取中…', forget: '解除设备配对',
+      };
+      const assocText = english ? {
+        title: 'Associations for this Session', about: 'Only Sessions you explicitly add here are eligible. Selecting a route in the directory does not add it.',
+        needsSource: 'Register this Session to add associations or send to them.', empty: 'No associations yet. Add a registered Session from the directory below.',
+        stale: 'Checking the current registration and associations. Actions are paused.', add: 'Add association', remove: 'Remove association', added: 'Associated',
+        recheck: 'No action was submitted. Review the current list and confirm again.', replace: 'To use the current registration, remove this association and then add it again from the directory.',
+        duplicate: 'Sending the same message to a target with a delivery or an unconfirmed receipt may deliver it twice.',
+        local: 'This device', remote: 'Other device', available: 'Available', unavailable: 'Unavailable', received: 'Last received from this Session',
+        recipient: 'Recipient', choose: 'Choose an associated Session', message: 'Message to associated Sessions', tooLong: 'Enter a valid message of up to 8,192 UTF-8 bytes.',
+        sendOne: 'Send to selected Session', sendAll: 'Send to all associated Sessions',
+        stayForReceipt: 'Keep this panel open to see receipts. Leaving it does not mean delivery failed.',
+        confirmAdd: (source, target) => `Add this association?\n\nFrom:\n${source}\n\nTo:\n${target}`,
+        confirmBody: 'Message to send:',
+        confirmRemove: target => `Remove this association? This will not unregister either Session or recall messages.\n\n${target}`,
+        confirmOne: target => `Send this message to the associated Session below?\n\n${target}`,
+        confirmAll: (total, offline) => `Send this message to all ${total} Sessions in the displayed association list?${offline ? ` Includes ${offline} currently unavailable.` : ''}`,
+        result: 'Latest send results', sending: 'Awaiting receipt', queued: 'Queued for delivery', accepted: 'Accepted for delivery',
+        failed: 'Not sent', uncertain: 'Receipt unconfirmed', changed: 'The association list changed. Review the refreshed list before sending again.',
+        receiptNote: 'Delivery receipts do not mean the message was read or the task is complete. Unconfirmed deliveries are not retried automatically.',
+      } : {
+        title: '当前会话的关联', about: '这里只向你明确添加的会话发送；在目录中选择目标不会添加关联。',
+        needsSource: '注册当前会话后，即可添加关联并发送消息。', empty: '暂无关联。可在下方目录中添加已登记的会话。',
+        stale: '正在核实当前注册和关联，暂不可操作。', add: '添加关联', remove: '移除关联', added: '已关联',
+        recheck: '本次未提交。请核对当前列表，再确认操作。', replace: '如需使用该会话当前的登记路由，请先移除旧关联，再从目录重新添加。',
+        duplicate: '向已有投递或回执未确认的目标再次发送同一条消息，可能造成重复投递。',
+        local: '本机', remote: '其他设备', available: '可用', unavailable: '暂不可用', received: '最近收到此会话的消息',
+        recipient: '收件会话', choose: '选择一个关联会话', message: '发给关联会话的消息', tooLong: '请输入有效消息（最多 8,192 个 UTF-8 字节）。',
+        sendOne: '发给所选会话', sendAll: '发给全部关联会话',
+        stayForReceipt: '请留在此页查看回执。离开后不保留结果，也不代表消息未送达。',
+        confirmAdd: (source, target) => `添加以下会话关联？\n\n来源：\n${source}\n\n目标：\n${target}`,
+        confirmBody: '发送内容：',
+        confirmRemove: target => `移除以下关联？这不会注销任何会话，也不会撤回消息。\n\n${target}`,
+        confirmOne: target => `将这条消息发给以下关联会话？\n\n${target}`,
+        confirmAll: (total, offline) => `将这条消息发给当前关联列表中的全部 ${total} 个会话？${offline ? `其中 ${offline} 个目前不可用。` : ''}`,
+        result: '最近一次发送的结果', sending: '等待投递回执', queued: '已进入投递队列', accepted: '投递已受理',
+        failed: '未发送', uncertain: '投递回执未确认', changed: '关联列表已变化。再次发送前请核对最新列表。',
+        receiptNote: '投递回执不代表已读或任务完成。回执未确认时不会自动重试。',
+      };
+      const identity = React.useMemo(() => ({ connection, sessionId }), [connection, sessionId]);
+      const current = React.useRef(null), pending = React.useRef(null), serial = React.useRef(0), deliveryRisk = React.useRef(null);
+      const [state, setState] = React.useState(null), [label, setLabel] = React.useState(''), [selected, setSelected] = React.useState(null);
+      const [busy, setBusy] = React.useState(false), [error, setError] = React.useState(null);
+      const [queryError, setQueryError] = React.useState(null), [query, setQuery] = React.useState('');
+      const [directoryNow, setDirectoryNow] = React.useState(0);
+      const [draft, setDraft] = React.useState(null), [recipient, setRecipient] = React.useState(null);
+      const [sendResult, setSendResult] = React.useState(null), [associationNotice, setAssociationNotice] = React.useState(null);
+      const value = state?.identity === identity ? state.value : null;
+      const observedAt = value ? state.observedAt : 0;
+      const draftText = draft?.identity === identity ? draft.text : '';
+      const roster = value?.associations;
+      const revisionRejected = sendResult?.identity === identity && sendResult.revision === roster?.revision
+        && sendResult.rows.some(row => row.status === 'failed' && row.errorCode === 'SESSION_ASSOCIATIONS_CHANGED');
+      const view = { identity, enabled, gate, value, queryError, observedAt, paired, connected, peerDeviceId, draftText, revisionRejected };
+      current.current = view;
+      const valid = () => { try { return current.current?.identity === identity && current.current.enabled && current.current.gate() === true; } catch { return false; } };
+      React.useEffect(() => {
+        current.current = view;
+        setState(null); setSelected(null); setError(null); setBusy(false); setLabel(''); setQueryError(null); setQuery('');
+        setDraft(null); setRecipient(null); setSendResult(null); setAssociationNotice(null); deliveryRisk.current = null;
+        return () => { serial.current++; pending.current?.abort(); pending.current = null; current.current = null; deliveryRisk.current = null; };
+      }, [identity, enabled]);
+      React.useEffect(() => {
+        if (!enabled) return;
+        void run('status', {}, true);
+        const refresh = setInterval(() => { setDirectoryNow(Date.now()); void run('status', {}, true); }, 2000);
+        return () => clearInterval(refresh);
+      }, [identity, enabled]);
+      async function run(action, extra = {}, automatic = false, attempt = null) {
+        if (!valid() || pending.current) return;
+        const request = ++serial.current, abort = new AbortController(); pending.current = abort;
+        if (!automatic) { setBusy(true); setError(null); setAssociationNotice(null); }
+        const showSend = rows => {
+          const possible = rows.filter(row => row.status !== 'failed' && row.status !== 'sending');
+          if (possible.length) {
+            const old = deliveryRisk.current;
+            const risk = old?.identity === identity && old.deviceId === attempt.deviceId && old.text === attempt.text ? old
+              : { identity, deviceId: attempt.deviceId, text: attempt.text, targets: new Set(), overflow: false };
+            for (const target of possible) {
+              if (risk.overflow) break;
+              risk.targets.add(sessionAssociationKey(target.deviceId, target.sessionId));
+              if (risk.targets.size > SESSION_ASSOCIATION_LIMIT) { risk.targets.clear(); risk.overflow = true; }
+            }
+            deliveryRisk.current = risk;
+          }
+          setSendResult({ identity, deviceId: attempt.deviceId, revision: attempt.revision, rows });
+        };
+        if (attempt) showSend(attempt.targets.map(target => ({ ...target, status: 'sending' })));
+        let timer, onAbort;
+        const live = () => valid() && request === serial.current && pending.current === abort && !abort.signal.aborted;
+        try {
+          const deadline = new Promise((_, reject) => {
+            onAbort = () => reject(new Error('INVALID_CONTEXT'));
+            abort.signal.addEventListener('abort', onAbort, { once: true });
+            timer = setTimeout(() => {
+              if (request === serial.current && pending.current === abort) { pending.current = null;
+                if (valid()) {
+                  if (attempt) { showSend(sessionSendOutcome(null, attempt)); setBusy(false); }
+                  else if (automatic) setQueryError('RPC_TIMEOUT');
+                  else { setError('RPC_TIMEOUT'); setBusy(false); }
+                } }
+              abort.abort(); reject(new Error('RPC_TIMEOUT'));
+            }, 20000);
+          });
+          const reply = await Promise.race([Promise.resolve(connection.rpc.call('/dualtransfer-rpc', 'session',
+            { action, payload: { sessionId, ...extra } }, abort.signal)), deadline]);
+          if (!live()) return;
+          if (attempt) {
+            const rows = sessionSendOutcome(reply, attempt);
+            if (live()) {
+              showSend(rows);
+              if (rows.every(row => row.status === 'queued' || row.status === 'accepted')) {
+                setDraft(previous => previous?.identity === identity && previous.text === attempt.text ? null : previous);
+              }
+            }
+            return;
+          }
+          if (reply?.ok !== true) throw new Error(/^[A-Z][A-Z0-9_]{0,95}$/u.test(reply?.error?.code || '') ? reply.error.code : 'SESSION_OPERATION_FAILED');
+          if (action === 'prepareGroupSend' || action === 'prepareAssociation') return reply.value;
+          const value = sessionManagementStatus(reply.value, sessionId);
+          if (!live()) return;
+          const observedAt = Date.now();
+          setState({ identity, value, observedAt }); setDirectoryNow(observedAt); setQueryError(null);
+          setSelected(previous => {
+            if (previous?.identity !== identity) return null;
+            if (previous.deviceId === value.deviceId && value.directory.local.some(entry => entry.sessionId === previous.sessionId)) return previous;
+            if (previous.deviceId === value.directory.remoteDeviceId && !value.pausedRemote.includes(previous.sessionId)
+              && value.directory.remote.some(entry => entry.sessionId === previous.sessionId)) return previous;
+            return null;
+          });
+        } catch (cause) {
+          if (live()) {
+            if (attempt) showSend(sessionSendOutcome(null, attempt));
+            else {
+              const code = /^[A-Z][A-Z0-9_]{0,95}$/u.test(cause?.message || '') ? cause.message : 'SESSION_OPERATION_FAILED';
+              if (automatic) setQueryError(code);
+              else { setError(code); if (SESSION_CONFIRMATION_ERRORS.has(code) || code === 'SESSION_ASSOCIATIONS_CHANGED') setAssociationNotice(identity); }
+            }
+          }
+        } finally {
+          clearTimeout(timer); if (onAbort) abort.signal.removeEventListener('abort', onAbort);
+          if (request === serial.current && pending.current === abort) { pending.current = null; if (valid() && !automatic) setBusy(false); }
+        }
+      }
+      const directoryStale = !enabled || !!queryError || !state?.observedAt || directoryNow - state.observedAt > 6000 || connected === null;
+      const directory = sessionGraphModel(value, query, agentBinding);
+      const empty = query.trim() ? (english ? 'No matching Sessions' : '没有匹配的会话') : text.none;
+      function selectNode(node) {
+        if (!valid() || pending.current || current.current.value !== value || directoryStale) return;
+        const remote = node.deviceId === value?.directory.remoteDeviceId;
+        const entries = remote ? value.directory.remote : node.deviceId === value?.deviceId ? value.directory.local : [];
+        if (!entries.some(entry => entry.sessionId === node.sessionId) || remote && (connected !== true
+          || peerDeviceId !== node.deviceId || value.pausedRemote.includes(node.sessionId))) return;
+        setSelected({ identity, deviceId: node.deviceId, sessionId: node.sessionId });
+      }
+      const item = (name, action, disabled = false, attributes = {}, onPending = null) => React.createElement('button', { type: 'button',
+        ...attributes, disabled: !enabled || busy || disabled, onClick: () => {
+          if (valid()) return pending.current ? onPending?.() : action();
+        } }, name);
+      const byAssociation = new Map(roster?.targets.map(target => [sessionAssociationKey(target.deviceId, target.sessionId), target]));
+      const associationFresh = (frame, now) => frame?.enabled && frame.value?.registered === true && !!frame.value.associations
+        && !frame.queryError && !frame.revisionRejected && frame.observedAt > 0 && now >= frame.observedAt && now - frame.observedAt <= 6000;
+      const actionsReady = associationFresh(view, directoryNow);
+      const reviewAssociations = () => { if (valid()) setAssociationNotice(identity); };
+      const associationButton = (name, action, disabled, attributes) => item(name, action, disabled, attributes, reviewAssociations);
+      function currentAssociations() {
+        const frame = current.current;
+        return valid() && !pending.current && frame?.value === value && associationFresh(frame, Date.now()) ? frame : null;
+      }
+      function routeAvailable(frame, target) {
+        const { value: status } = frame;
+        if (target.deviceId === status.deviceId) return status.directory.local.some(entry => entry.sessionId === target.sessionId);
+        return frame.paired === true && frame.connected === true && status.remoteSupported === true
+          && frame.peerDeviceId === target.deviceId && status.directory.remoteDeviceId === target.deviceId
+          && !status.pausedRemote.includes(target.sessionId) && status.directory.remote.some(entry => entry.sessionId === target.sessionId);
+      }
+      const associationName = target => target.label || target.sessionId;
+      const associationDevice = target => target.deviceId === value.deviceId ? assocText.local : assocText.remote;
+      const associationIdentity = target => `${associationDevice(target)} · ${target.deviceId} / ${target.sessionId}`;
+      const associationDescription = target => `${associationName(target)}\n${associationIdentity(target)}`;
+      const validDraft = draftText.length <= 8192 && !!draftText.trim() && draftText.isWellFormed()
+        && new TextEncoder().encode(draftText).length <= 8192;
+      const recipientKey = recipient?.identity === identity && recipient.revision === roster?.revision && byAssociation.has(recipient.key) ? recipient.key : '';
+      const recipientTarget = byAssociation.get(recipientKey);
+      const isAvailable = target => target?.available === true && routeAvailable(view, target);
+      function confirmingFrame() {
+        const frame = current.current;
+        // Reading a native dialog may take longer than one directory poll. The
+        // Host rechecks the captured registration and its confirmation lifetime.
+        return valid() && !pending.current && frame?.value === value && !frame.queryError ? frame : null;
+      }
+      async function changeAssociation(target, add) {
+        const key = sessionAssociationKey(target.deviceId, target.sessionId);
+        const permitted = frame => !!frame && (add ? !byAssociation.has(key) && byAssociation.size < SESSION_ASSOCIATION_LIMIT
+          && !(target.deviceId === value.deviceId && target.sessionId === sessionId) && routeAvailable(frame, target) : byAssociation.has(key));
+        if (!permitted(currentAssociations())) return reviewAssociations();
+        const destination = { targetDeviceId: target.deviceId, targetSessionId: target.sessionId };
+        const raw = await run('prepareAssociation', add ? destination : { ...destination, enabled: false, associationRevision: roster.revision });
+        if (raw === undefined) return;
+        if (!permitted(confirmingFrame())) return reviewAssociations();
+        let preview;
+        try { preview = sessionAssociationConfirmation(raw, { deviceId: value.deviceId, sessionId }, target); }
+        catch { return reviewAssociations(); }
+        const question = add ? assocText.confirmAdd(associationDescription(preview.source), associationDescription(preview.target))
+          : assocText.confirmRemove(associationDescription(preview.target));
+        if (!window.confirm(question)) return;
+        if (!permitted(confirmingFrame())) return reviewAssociations();
+        return run('associate', { ...destination, enabled: add, confirm: true, confirmationId: preview.id });
+      }
+      async function sendToAssociations(all) {
+        const targetReady = frame => !!frame && frame.draftText === draftText && (all || recipientTarget?.available === true && routeAvailable(frame, recipientTarget));
+        if (!validDraft || !targetReady(currentAssociations())) return reviewAssociations();
+        const targets = all ? roster.targets : [recipientTarget];
+        if (!targets.length) return;
+        const attempt = { revision: roster.revision, deviceId: value.deviceId, text: draftText,
+          targets: targets.map(({ deviceId, sessionId, label }) => ({ deviceId, sessionId, label })) };
+        const risk = deliveryRisk.current;
+        const duplicate = risk?.identity === identity && risk.deviceId === value.deviceId && risk.text === draftText
+          && (risk.overflow || targets.some(target => risk.targets.has(sessionAssociationKey(target.deviceId, target.sessionId))));
+        const warning = duplicate ? `\n\n${assocText.duplicate}` : '';
+        if (!all) {
+          if (!window.confirm(assocText.confirmOne(associationDescription(recipientTarget)) + warning)) return;
+          if (!targetReady(currentAssociations())) return reviewAssociations();
+          return run('send', { confirm: true, associationRevision: attempt.revision, targetDeviceId: recipientTarget.deviceId,
+            targetSessionId: recipientTarget.sessionId, text: draftText }, false, attempt);
+        }
+        const raw = await run('prepareGroupSend', { associationRevision: attempt.revision, text: attempt.text });
+        if (raw === undefined) return;
+        if (!targetReady(confirmingFrame())) return reviewAssociations();
+        let preview;
+        try { preview = sessionGroupConfirmation(raw, attempt, sessionId); }
+        catch { return reviewAssociations(); }
+        const names = preview.targets.map((target, index) => `${index + 1}. ${associationDescription(target)}${target.available ? '' : ` · ${assocText.unavailable}`}`).join('\n');
+        const question = assocText.confirmAll(preview.targets.length, preview.targets.filter(target => !target.available).length);
+        if (!window.confirm(`${question}${warning}\n\n${names}\n\n${assocText.confirmBody}\n${preview.text}`)) return;
+        if (!targetReady(confirmingFrame())) return reviewAssociations();
+        return run('send', { confirm: true, allAssociated: true, confirmationId: preview.id }, false,
+          { ...attempt, targets: preview.targets.map(({ deviceId, sessionId, label }) => ({ deviceId, sessionId, label })) });
+      }
+      const row = (entry, remote = false) => {
+        const device = remote ? value.directory.remoteDeviceId : value.deviceId;
+        const paused = remote && value.pausedRemote.includes(entry.sessionId);
+        if (entry.registered !== true) return React.createElement('div', {
+          key: entry.key, 'data-session-agent-binding': remote ? 'remote' : 'local',
+          'data-session-connection': entry.sessionId || undefined,
+          'data-session-device': remote ? 'remote' : 'local',
+          'data-session-peer-unpublished': remote && !entry.sessionId ? true : undefined,
+          style: { borderTop: '1px solid currentColor', paddingTop: 6, display: 'grid', gap: 4 } },
+          React.createElement('strong', null, entry.label || (remote ? text.peerBound : entry.sessionId)),
+          entry.sessionId ? React.createElement('code', { style: { overflowWrap: 'anywhere', fontSize: 11 } }, entry.sessionId) : null,
+          React.createElement('small', null, text.bindingOnly));
+        const target = { deviceId: device, sessionId: entry.sessionId, label: entry.label };
+        const associated = byAssociation.has(sessionAssociationKey(device, entry.sessionId));
+        const canAdd = !!roster && !associated && (device !== value.deviceId || entry.sessionId !== sessionId) && routeAvailable(view, target);
+        return React.createElement('div', { key: `${device}:${entry.sessionId}`, 'data-session-connection': entry.sessionId,
+          'data-session-device': remote ? 'remote' : 'local', style: { borderTop: '1px solid currentColor', paddingTop: 6, display: 'grid', gap: 4 } },
+          React.createElement('span', null, entry.label || entry.sessionId),
+          React.createElement('code', { style: { overflowWrap: 'anywhere', fontSize: 11 } }, entry.sessionId),
+          React.createElement('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+            item(text.select, () => setSelected({ identity, deviceId: device, sessionId: entry.sessionId }), paused,
+              { 'data-session-select': entry.sessionId }),
+            remote ? item(paused ? text.resume : text.pause, () => {
+              const currentRoute = () => {
+                const frame = current.current, age = Date.now() - frame?.observedAt;
+                return valid() && frame.value === value && !frame.queryError && age >= 0 && age <= 6000
+                  && frame.paired === true && frame.connected === true && frame.peerDeviceId === device;
+              };
+              if (currentRoute() && window.confirm(text.confirmRemote) && currentRoute())
+                return run('remoteSending', { targetDeviceId: device, targetSessionId: entry.sessionId, enabled: paused, confirm: true });
+            }, directoryStale || paired !== true || connected !== true || peerDeviceId !== device,
+              { 'data-session-toggle-remote': entry.sessionId, 'data-session-paused': paused ? 'true' : 'false' })
+              : item(text.remove, () => { if (window.confirm(text.confirmRemove)) return run('unregisterTarget', { targetSessionId: entry.sessionId, confirm: true }); },
+                false, { 'data-session-disconnect': entry.sessionId }),
+             associated ? React.createElement('small', { 'data-session-associated': entry.sessionId }, assocText.added)
+               : canAdd ? associationButton(assocText.add, () => changeAssociation(target, true), !actionsReady || byAssociation.size >= SESSION_ASSOCIATION_LIMIT,
+                 { 'data-session-associate': entry.sessionId, 'aria-label': `${assocText.add}: ${associationName(target)} · ${associationIdentity(target)}` }) : null));
+      };
+      const idStyle = { overflowWrap: 'anywhere', fontSize: 11 };
+      const listStyle = { display: 'grid', gap: 8, margin: 0, paddingInlineStart: 22, maxHeight: 240, overflow: 'auto' };
+      const controlsStyle = { display: 'flex', gap: 6, flexWrap: 'wrap' };
+      const targetDetails = target => React.createElement('div', { style: { display: 'grid', gap: 3, overflowWrap: 'anywhere' } },
+        React.createElement('strong', null, associationName(target)), React.createElement('code', { style: idStyle }, associationIdentity(target)));
+      const resultRows = enabled && sendResult?.identity === identity && sendResult.deviceId === value?.deviceId ? sendResult.rows : null;
+      const results = resultRows ? React.createElement('div', { role: 'status', 'data-session-association-results': true, style: { display: 'grid', gap: 6 } },
+        React.createElement('strong', null, assocText.result),
+        resultRows.some(target => target.status === 'failed' && target.errorCode === 'SESSION_ASSOCIATIONS_CHANGED')
+          ? React.createElement('small', null, assocText.changed)
+          : resultRows.some(target => target.status === 'failed' && SESSION_CONFIRMATION_ERRORS.has(target.errorCode))
+            ? React.createElement('small', null, assocText.recheck) : null,
+        React.createElement('ul', { tabIndex: 0, 'aria-label': assocText.result, style: listStyle }, ...resultRows.map(target => React.createElement('li', {
+          key: sessionAssociationKey(target.deviceId, target.sessionId), 'data-session-association-result': target.status,
+          'data-session-association-device': target.deviceId, 'data-session-association-session': target.sessionId,
+        }, targetDetails(target), React.createElement('span', null, assocText[target.status]),
+        target.errorCode ? React.createElement('code', { style: { ...idStyle, marginInlineStart: 6 } }, target.errorCode) : null))),
+        React.createElement('small', null, assocText.receiptNote)) : null;
+      const associations = roster !== undefined ? React.createElement('section', { 'aria-label': assocText.title, 'data-session-associations': true,
+        style: { display: 'grid', gap: 8, borderBlock: '1px solid currentColor', paddingBlock: 8 } },
+        React.createElement('strong', null, assocText.title), React.createElement('small', null, assocText.about),
+        !roster ? React.createElement('small', null, assocText.needsSource) : React.createElement(React.Fragment, null,
+          !actionsReady ? React.createElement('small', { 'data-session-association-stale': true }, assocText.stale) : null,
+          associationNotice === identity ? React.createElement('small', { role: 'status', 'data-session-association-review': true }, assocText.recheck) : null,
+          !roster.targets.length ? React.createElement('small', null, assocText.empty) : React.createElement(React.Fragment, null,
+            React.createElement('ul', { style: listStyle }, ...roster.targets.map(target => {
+              const received = target.receivedAt === null ? null : new Date(target.receivedAt);
+              return React.createElement('li', { key: sessionAssociationKey(target.deviceId, target.sessionId),
+                'data-session-association-target': target.sessionId, 'data-session-association-device': target.deviceId },
+                targetDetails(target),
+                React.createElement('div', { style: { ...controlsStyle, alignItems: 'center' } },
+                  React.createElement('small', null, isAvailable(target) ? assocText.available : assocText.unavailable),
+                  associationButton(assocText.remove, () => changeAssociation(target, false), !actionsReady,
+                    { 'data-session-disassociate': target.sessionId, 'aria-label': `${assocText.remove}: ${associationName(target)} · ${associationIdentity(target)}` })),
+                actionsReady && !target.available && routeAvailable(view, target)
+                  ? React.createElement('small', { style: { display: 'block' }, 'data-session-association-replace': true }, assocText.replace) : null,
+                received ? React.createElement('small', { style: { display: 'block' } }, `${assocText.received}: `,
+                  React.createElement('time', { dateTime: received.toISOString(), 'data-session-association-received': true }, received.toLocaleString(locale))) : null);
+            })),
+            React.createElement('label', { style: { display: 'grid', gap: 3, minWidth: 0, fontSize: 12 } }, assocText.recipient,
+              React.createElement('select', { value: recipientKey, disabled: !actionsReady || busy, 'data-session-association-recipient': true,
+                style: { width: '100%', minWidth: 0 }, onChange: event => {
+                  const key = event.target.value;
+                  if (valid() && (key === '' || byAssociation.has(key))) setRecipient({ identity, key, revision: roster.revision });
+                } }, React.createElement('option', { value: '' }, assocText.choose), ...roster.targets.map(target => {
+                  const key = sessionAssociationKey(target.deviceId, target.sessionId);
+                  return React.createElement('option', { key, value: key, disabled: !isAvailable(target), title: associationIdentity(target) },
+                    `${associationDevice(target)} ${target.sessionId.slice(-8)} · ${associationName(target)} · ${associationIdentity(target)}${isAvailable(target) ? '' : ` · ${assocText.unavailable}`}`);
+                }))),
+            React.createElement('label', { style: { display: 'grid', gap: 3, minWidth: 0, fontSize: 12 } }, assocText.message,
+              React.createElement('textarea', { value: draftText, rows: 3, maxLength: 8192, disabled: !enabled || busy,
+                'data-session-association-message': true, style: { width: '100%', boxSizing: 'border-box', resize: 'vertical' },
+                onChange: event => {
+                  if (!valid() || event.target.value === draftText) return;
+                  deliveryRisk.current = null;
+                  setDraft({ identity, text: event.target.value });
+                } })),
+            draftText.trim() && !validDraft ? React.createElement('small', { role: 'status' }, assocText.tooLong) : null,
+            React.createElement('small', null, assocText.stayForReceipt),
+            React.createElement('div', { style: controlsStyle },
+              associationButton(assocText.sendOne, () => sendToAssociations(false), !actionsReady || !validDraft || !isAvailable(recipientTarget), { 'data-session-association-send': 'one' }),
+              associationButton(`${assocText.sendAll} (${roster.targets.length})`, () => sendToAssociations(true), !actionsReady || !validDraft, { 'data-session-association-send': 'all' })))),
+        results) : null;
+      return React.createElement('section', { 'data-session-manager': 'true', style: { display: 'grid', gap: 8, padding: 10, border: '1px solid currentColor', borderRadius: 8 } },
+        React.createElement('strong', null, text.title), React.createElement('small', null, text.info),
+        React.createElement('strong', { 'data-paired-device-count': paired === true ? 1 : paired === false ? 0 : 'unknown' },
+          `${text.pairedDevices} (${paired === true ? 1 : paired === false ? 0 : '—'})`),
+        agentBinding?.localReady === true ? React.createElement('small', { 'data-current-agent-binding': true }, text.currentAgent) : null,
+        React.createElement('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+          item(busy ? text.loading : text.refresh, () => run('status'), false, { 'data-session-refresh': 'true' }),
+          item(text.register, () => { if (window.confirm(text.confirmRegister)) return run('register', { confirm: true, label: label.trim() }); },
+            value?.registered === true, { 'data-session-register': 'true' }),
+          paired && onForget ? item(text.forget, onForget, !canForget, { 'data-session-forget': 'true' }) : null),
+        React.createElement('input', { value: label, maxLength: 80, disabled: !enabled || busy, placeholder: text.nickname,
+          'aria-label': text.nickname, 'data-session-label': 'true', onChange: e => { if (valid()) setLabel(e.target.value); } }),
+        React.createElement('small', { 'data-session-current': value?.registered ? 'registered' : agentBinding?.localReady === true ? 'bound' : 'unverified' },
+          value?.registered ? text.registered : agentBinding?.localReady === true ? text.bound : text.unknown),
+        error || !workspace && queryError ? React.createElement('code', { role: 'status', 'data-session-error': error || queryError }, error || queryError) : null,
+        value?.agentBindings?.errorCode ? React.createElement('code', { role: 'status', 'data-session-name-error': value.agentBindings.errorCode }, value.agentBindings.errorCode) : null,
+        workspace ? React.createElement(React.Fragment, null,
+          queryError ? React.createElement('code', { role: 'status', 'data-session-query-error': queryError }, queryError) : null,
+          React.createElement('label', { style: { display: 'grid', gap: 4, fontSize: 12 } },
+            english ? 'Filter by Session name or ID' : '筛选对话名称或 Session ID',
+            React.createElement('input', { value: query, maxLength: 128, onChange: event => setQuery(event.target.value),
+              'data-session-directory-filter': true, placeholder: english ? 'All Session connections update automatically' : '所有会话连接自动更新' })),
+          React.createElement(SessionTopology, { value, locale, query, selected: selected?.identity === identity ? selected : null,
+            onSelect: selectNode, enabled: enabled && !busy, paired, connected, peerDeviceId,
+            observedAt: state?.identity === identity ? state.observedAt : null, stale: directoryStale, agentBinding })) : null,
+        associations,
+        !directory ? React.createElement('small', null, text.unverified) : React.createElement(React.Fragment, null,
+          React.createElement('strong', { 'data-session-local-count': directory.localCount }, `${text.local} (${directory.localCount})`),
+          directory.local.length ? directory.local.map(x => row(x)) : React.createElement('small', null, empty),
+          React.createElement('strong', { 'data-session-remote-count': directory.remoteCount ?? 'unknown' }, `${text.remote} (${directory.remoteCount ?? '—'})`),
+          !value.remoteSupported ? React.createElement('small', null, text.unsupported) : null,
+          value.agentBindings?.peerReady && !value.agentBindings.supported ? React.createElement('small', { 'data-session-name-sharing': 'unsupported' }, text.nameUnsupported) : null,
+          !directory.remoteDeviceId ? React.createElement('small', null, text.unverified)
+            : directory.remote.length ? directory.remote.map(x => row(x, true)) : React.createElement('small', null, empty)),
+        selected?.identity === identity ? React.createElement('code', { 'data-session-selected': selected.sessionId, style: { overflowWrap: 'anywhere' } },
+          `${text.selected}: ${selected.deviceId} / ${selected.sessionId}`) : null);
+    }
+
+    const WORKSPACE_PANEL_ID = 'dualtransfer';
+    const WORKSPACE_TABS = ['connection', 'diagnostics', 'project', 'history', 'policy', 'help'];
+    function connectionEditContext(previous, snapshot) {
+      const phase = snapshot?.phase, peer = snapshot?.peer;
+      if (!['off', 'starting', 'running', 'stopping', 'failed', 'closed'].includes(phase)) return previous;
+      const prior = previous?.lifecycle.pair;
+      let pair = prior, verified = false;
+      if (peer?.pairingKnown === true) {
+        if (peer.paired === false && peer.pairingId == null) pair = null;
+        else if (peer.paired === true && ['pairingId', 'deviceId', 'peerDeviceId'].every(key => UUID.test(peer[key] || ''))) {
+          const same = prior?.pairingId === peer.pairingId && prior.deviceId === peer.deviceId && prior.peerDeviceId === peer.peerDeviceId;
+          // The stopped, display-only persisted summary intentionally omits the generation.
+          const generation = UUID.test(peer.generation || '') ? peer.generation : same ? prior.generation : null;
+          if (!same || prior.generation !== generation) pair = { pairingId: peer.pairingId, deviceId: peer.deviceId, peerDeviceId: peer.peerDeviceId, generation };
+          verified = generation !== null && peer.generation === generation;
+        }
+      }
+      const lifecycle = previous?.lifecycle.phase === phase && pair === prior ? previous.lifecycle : { phase, pair };
+      let endpoint = previous?.lifecycle === lifecycle ? previous.endpoint : null;
+      if (phase === 'running' && verified && typeof peer.ready === 'boolean') endpoint = peer.ready ? null : endpoint || {};
+      return { lifecycle, endpoint };
+    }
+    function AgentComponent({ connection, sessionId, sessionLabel, locale, languageControl, capability, surface = 'popover', initialTab = 'connection', onOpenWorkspace, onBack }) {
+      const workspace = surface === 'workspace';
+      const startTab = WORKSPACE_TABS.includes(initialTab) ? initialTab : 'connection';
       const t = translator(locale);
       const [observation, setObservation] = React.useState(null), [error, setError] = React.useState('');
       const [mutationFailure, setMutationFailure] = React.useState(null), mutationError = React.useRef(null);
       const [busy, setBusy] = React.useState(false), [invitation, setInvitation] = React.useState(null);
+      const [communication, setCommunication] = React.useState(null), communicationRequest = React.useRef(0);
+      const [lan, setLan] = React.useState(null), lanRequest = React.useRef(0);
+      const [feedbackDraft, setFeedbackDraft] = React.useState(null), [feedback, setFeedback] = React.useState(null), feedbackRequest = React.useRef(0);
       const serial = React.useRef(0), active = React.useRef(null), scope = React.useRef(null), mounted = React.useRef(true), deadline = React.useRef(null);
       const statusSerial = React.useRef(0), statusRequest = React.useRef(null), lastStatus = React.useRef(null), statusMutation = React.useRef(false);
       const [, advanceConnectionEpoch] = React.useReducer(epoch => epoch + 1, 0);
@@ -2495,6 +3447,28 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
       const local = localOrigin && state === 'connected';
       const currentObservation = observation?.scope === captured ? observation : null;
       const value = currentObservation?.value || null;
+      // Last confirmed lifecycle is only for keeping an editor mounted. Never use it to authorize an RPC.
+      const editLifecycle = currentObservation?.edits?.lifecycle ?? null;
+      const endpointOwner = currentObservation?.edits?.endpoint ?? null;
+      function publishObservation(next, background = false) {
+        setObservation(previous => {
+          const same = previous?.scope === captured ? previous : null;
+          if (background && same) return same;
+          return { scope: captured, ...next, value: next.loading ? same?.value ?? null : next.value,
+            edits: connectionEditContext(same?.edits ?? null, next.loading || next.error ? null : next.value) };
+        });
+      }
+      function freshConnectionStatus() {
+        const latest = lastStatus.current, live = panelLive.current;
+        const age = latest ? Date.now() - latest.at : Infinity;
+        return !statusRequest.current && !statusMutation.current && live?.scope === captured && live.connection === connection
+          && live.statusObserved && latest?.scope === captured && latest.value === live.snapshot
+          && age >= 0 && age <= 6000 ? live.snapshot : null;
+      }
+      function matchesConnectionPair(peer, pair) {
+        return peer?.pairingKnown === true && (pair === null ? peer.paired === false && peer.pairingId == null
+          : !!pair?.generation && peer.paired === true && ['pairingId', 'deviceId', 'peerDeviceId', 'generation'].every(key => peer[key] === pair[key]));
+      }
       function businessProjection(snapshot) {
         const binding = snapshot?.binding, peer = snapshot?.peer;
         const publicField = field => typeof field === 'string' && field.length > 0 && field.length <= 256 && !/[\u0000-\u001f\u007f]/u.test(field);
@@ -2506,10 +3480,13 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         return { operationId: binding.operationId, pairingId: peer.pairingId, authorityVersion: peer.authorityVersion,
           deviceId: peer.deviceId, peerDeviceId: peer.peerDeviceId };
       }
-      // This private token is never sent over RPC. A fresh canonical observation cannot borrow old panel data,
-      // even if a restarted transport happens to reuse the same numeric authority version.
+      // Equivalent ready observations keep the current panel and expanded message.
+      // Connection scope, readiness and binding authority changes still retire old data.
+      const businessIdentity = businessProjection(value);
       const businessOwner = React.useMemo(() => value ? { scope: captured, connection, snapshot: value,
-        projection: businessProjection(value) } : null, [captured, connection, value]);
+        projection: businessIdentity } : null, [captured, connection, businessIdentity ? null : value,
+          businessIdentity?.operationId, businessIdentity?.pairingId, businessIdentity?.authorityVersion,
+          businessIdentity?.deviceId, businessIdentity?.peerDeviceId]);
       function matchesBusinessOwner(snapshot, owner) {
         const projection = businessProjection(snapshot);
         return owner?.projection && projection && Object.keys(owner.projection).every(field => projection[field] === owner.projection[field]);
@@ -2519,20 +3496,19 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
       const endpointDraft = React.useRef(null), [endpointForm, setEndpointForm] = React.useState(null);
       function closeEndpointUpdate() { endpointDraft.current = null; setEndpointForm(null); }
       function canUpdateEndpoint() {
-        return canConnect() && currentPanel(panelFrame, 'connection') && currentObservation?.loading === false && !currentObservation.error
-          && value?.peer?.paired === true && value.peer.ready !== true && UUID.test(value.peer.pairingId || '')
-          && Number.isSafeInteger(value.peer.authorityVersion) && value.peer.authorityVersion >= 0;
+        const snapshot = freshConnectionStatus(), peer = snapshot?.peer, pair = editLifecycle?.pair;
+        return canConnect() && currentEditPanel(panelFrame, 'connection') && panel.editLifecycle === editLifecycle
+          && snapshot?.phase === 'running' && !!endpointOwner && !!pair && matchesConnectionPair(peer, pair) && peer.ready === false
+          && Number.isSafeInteger(peer.authorityVersion) && peer.authorityVersion >= 0;
       }
       function currentEndpointDraft(form = endpointDraft.current) {
-        return form && form === endpointDraft.current && form.scope === captured && form.connection === connection
-          && form.owner === businessOwner && panelLive.current?.owner === form.owner
-          && form.pairingId === value?.peer?.pairingId && currentPanel(form.frame, 'connection') && canUpdateEndpoint();
+        return form && form === endpointDraft.current && form.owner === endpointOwner && panelLive.current?.endpointOwner === form.owner
+          && currentEditPanel(form.frame, 'connection');
       }
       function beginEndpointUpdate() {
         if (!canUpdateEndpoint()) return;
         closeConnect(); retireInvitation();
-        const form = { scope: captured, connection, owner: businessOwner, frame: panelFrame,
-          pairingId: value.peer.pairingId, host: '', port: '' };
+        const form = { owner: endpointOwner, frame: panelFrame, pairingId: editLifecycle.pair.pairingId, host: '', port: '' };
         endpointDraft.current = form; setEndpointForm(form); setError('');
       }
       function changeEndpointField(field, event) {
@@ -2542,13 +3518,13 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
       }
       async function submitEndpointUpdate() {
         const form = endpointDraft.current;
-        if (!currentEndpointDraft(form)) return;
+        if (!currentEndpointDraft(form) || !canUpdateEndpoint()) return;
         const host = form.host.trim(), text = form.port.trim(), port = Number(text);
         if (!host || host.length > 253 || /[\s\\/?#@\u0000]/u.test(host)
           || !/^[0-9]{1,5}$(?![\s\S])/.test(text) || !Number.isInteger(port) || port < 1 || port > 65535) {
           setError('INVALID_ENDPOINT'); return;
         }
-        if (!window.confirm(t('endpointUpdateConfirm', { host, port })) || !currentEndpointDraft(form)) return;
+        if (!window.confirm(t('endpointUpdateConfirm', { host, port })) || !currentEndpointDraft(form) || !canUpdateEndpoint()) return;
         closeEndpointUpdate();
         await perform('updateEndpoint', { pairingId: form.pairingId, host, port, confirm: true });
       }
@@ -2569,19 +3545,47 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
       function setPolicySnapshot(data, owner = businessOwner) { setPolicyState(data ? { owner, data } : null); }
       function setPreview(data, owner = businessOwner) { setPreviewState(data ? { owner, data } : null); }
       const [viewBusy, setViewBusy] = React.useState(false), [viewError, setViewError] = React.useState(''), [viewNotice, setViewNotice] = React.useState(false);
-      const [panel, setPanel] = React.useState(() => ({ scope: captured, connection, epoch: 0, open: false, tab: 'connection' }));
+      const [panel, setPanel] = React.useState(() => ({ scope: captured, connection, editLifecycle, epoch: 0, open: workspace, tab: startTab }));
       const panelOwned = panel.scope === captured && panel.connection === connection;
       const panelOpen = panelOwned && panel.open;
-      const panelFrame = { scope: captured, connection, owner: businessOwner, epoch: panel.epoch, open: panelOpen, tab: panel.tab, pairingId: value?.peer?.pairingId || null };
+      const panelFrame = { scope: captured, connection, owner: businessOwner, epoch: panel.epoch, open: panelOpen, tab: panel.tab,
+        pairingId: value?.peer?.pairingId || null, editLifecycle, endpointOwner, snapshot: value,
+        statusObserved: currentObservation?.loading === false && !currentObservation.error };
       panelLive.current = panelFrame;
-      function currentPanel(frame, tab = null, requireLocal = true) {
+      // The title actions slot clips overflowing descendants, including hit testing.
+      // Keep the same session-owned panel, but paint its popover in the app root.
+      const detailsRoot = !workspace && panelOpen ? panelTrigger.current?.ownerDocument.getElementById('root') : null;
+      const renderDetails = content => workspace ? content : detailsRoot ? createPortal(content, detailsRoot) : null;
+      React.useLayoutEffect(() => {
+        const trigger = panelTrigger.current, element = panelElement.current;
+        if (!detailsRoot || !trigger || !element) return;
+        const { documentElement, defaultView } = trigger.ownerDocument;
+        const position = () => {
+          const { right, bottom } = trigger.getBoundingClientRect();
+          const top = bottom + 8, width = documentElement.clientWidth;
+          element.style.top = `${top}px`;
+          element.style.right = `${Math.max(12, Math.min(width - right, width - element.offsetWidth - 12))}px`;
+          element.style.maxHeight = `${Math.max(0, documentElement.clientHeight - Math.max(140, top + 12))}px`;
+        };
+        position();
+        defaultView.addEventListener('resize', position);
+        const observer = new ResizeObserver(position);
+        observer.observe(trigger.parentElement);
+        return () => { observer.disconnect(); defaultView.removeEventListener('resize', position); };
+      }, [detailsRoot, captured, connection]);
+      function currentEditPanel(frame, tab = null, requireLocal = true) {
         const now = panelLive.current;
         return mounted.current && scope.current === captured && frame?.scope === captured && frame.connection === connection
           && now?.scope === captured && now.connection === connection
-          && (!['history', 'policy'].includes(frame.tab) || now.owner === frame.owner && frame.owner === businessOwner)
-          && now.open && frame.open && now.epoch === frame.epoch && now.pairingId === frame.pairingId
+          && now.open && frame.open && now.epoch === frame.epoch && panel.editLifecycle === frame.editLifecycle
+          && now.editLifecycle === frame.editLifecycle
           && (tab === null || now.tab === tab) && (!requireLocal || (local && connection.isLoopback === true
             && connection.state.getSnapshot() === 'connected' && safeLocalOrigin()));
+      }
+      function currentPanel(frame, tab = null, requireLocal = true) {
+        const now = panelLive.current;
+        return currentEditPanel(frame, tab, requireLocal) && now.pairingId === frame.pairingId
+          && (!['history', 'policy'].includes(frame.tab) || now.owner === frame.owner && frame.owner === businessOwner);
       }
       function retirePanelRequest() {
         panelRequestSerial.current += 1;
@@ -2592,30 +3596,35 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         retirePanelRequest();
         importTicket.current += 1; connectInput.current = null; setConnectFormScope(null); setConnectPreview(null); setConnectAdvanced(false); closeEndpointUpdate(); retireInvitation(); setCopyNotice(null);
         setRecords(null); setPolicySnapshot(null); setExpanded(null); setPreview(null); setViewBusy(false); setViewError(''); setViewNotice(false);
-        const next = { scope: captured, connection, owner: businessOwner, epoch: ++panelSequence.current, open, tab, pairingId: value?.peer?.pairingId || null };
+        feedbackRequest.current += 1; setFeedbackDraft(null); setFeedback(null);
+        const next = { ...panelFrame, epoch: ++panelSequence.current, open, tab };
         panelLive.current = next; setPanel(next);
       }
       function closePanel(frame = panelFrame) {
-        if (currentPanel(frame, null, false)) changePanel(false);
+        if (currentEditPanel(frame, null, false)) changePanel(false);
       }
       function choosePanel(tab) {
-        if (!mounted.current || scope.current !== captured || panelLive.current?.connection !== connection) return;
+        const now = panelLive.current;
+        if (!mounted.current || scope.current !== captured || now?.connection !== connection || now.open && now.tab === tab) return;
         changePanel(true, tab);
       }
       React.useEffect(() => {
-        changePanel(panelOwned && panel.open, panelOwned ? panel.tab : 'connection');
+        changePanel(workspace || (panelOwned && panel.open), panelOwned ? panel.tab : startTab);
         return () => { retirePanelRequest(); panelSequence.current += 1; panelLive.current = null; connectInput.current = null; endpointDraft.current = null; importTicket.current += 1; retireInvitation(false); };
-      }, [captured, connection, local, value?.phase, value?.peer?.pairingId]);
+      }, [captured, connection, local, editLifecycle]);
       React.useEffect(() => {
-        attemptedReplies.current = new Set(); clearAttempts.current = new WeakSet(); closeEndpointUpdate();
-        // Only business panels need a new epoch. Do not retire a connection invitation on a status refresh.
+        if (endpointDraft.current && endpointDraft.current.owner !== endpointOwner) closeEndpointUpdate();
+      }, [endpointOwner]);
+      React.useEffect(() => {
+        attemptedReplies.current = new Set(); clearAttempts.current = new WeakSet();
+        // Only business panels need a new epoch on a business-owner change.
         if (panelOwned && panel.open && ['history', 'policy'].includes(panel.tab)) changePanel(true, panel.tab);
         else { setRecords(null); setPolicySnapshot(null); setPreview(null); }
       }, [captured, connection, businessOwner]);
       React.useEffect(() => {
-        if (!panelOpen || typeof window.document?.addEventListener !== 'function') return;
+        if (workspace || !panelOpen || typeof window.document?.addEventListener !== 'function') return;
         const outside = event => {
-          if (!currentPanel(panelFrame, null, false) || panelElement.current?.contains(event.target) || panelTrigger.current?.contains(event.target)) return;
+          if (!currentEditPanel(panelFrame, null, false) || panelElement.current?.contains(event.target) || panelTrigger.current?.contains(event.target)) return;
           closePanel(panelFrame);
         };
         const escape = event => { if (event.key === 'Escape') closePanel(panelFrame); };
@@ -2645,29 +3654,28 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         const request = statusRequest.current; statusRequest.current = null;
         if (request) { clearTimeout(request.timeout); request.abort.abort(); }
       }
-      function observeStatus(force = false) {
+      function observeStatus(force = false, background = false) {
         if (!local || statusMutation.current || !mounted.current || scope.current !== captured
           || connection.isLoopback !== true || connection.state.getSnapshot() !== 'connected' || !safeLocalOrigin()) return;
         if (statusRequest.current?.scope === captured) return statusRequest.current.promise;
-        // Merge repeated refresh clicks without a timer or a background polling loop.
+        // Coalesce automatic reads and repeated refresh clicks into one request.
         if (!force && lastStatus.current?.scope === captured && Date.now() - lastStatus.current.at < 250) return;
         const ticket = ++statusSerial.current, abort = new AbortController();
-        const request = { scope: captured, abort, timeout: null, promise: null }; statusRequest.current = request;
+        const request = { scope: captured, abort, timeout: null, promise: null, value: null }; statusRequest.current = request;
         const valid = () => mounted.current && scope.current === captured && ticket === statusSerial.current && !statusMutation.current
           && connection.isLoopback === true && connection.state.getSnapshot() === 'connected' && safeLocalOrigin();
-        const pending = previous => ({ scope: captured, value: previous?.scope === captured ? previous.value : null, loading: true, error: '' });
-        setObservation(pending);
+        publishObservation({ loading: true, error: '' }, background);
         request.timeout = setTimeout(() => {
           if (!valid()) return;
           statusSerial.current += 1; statusRequest.current = null; lastStatus.current = { scope: captured, at: Date.now() };
-          setObservation({ scope: captured, value: null, loading: false, error: 'WAIT_TIMEOUT' }); abort.abort();
+          publishObservation({ value: null, loading: false, error: 'WAIT_TIMEOUT' }); abort.abort();
         }, 20000);
         request.promise = (async () => {
           try {
             const reply = await connection.rpc.call('/dualtransfer-rpc', 'agent', { action: 'status', payload: { sessionId } }, abort.signal);
             if (reply?.ok !== true) {
               const code = diagnosticCode(reply?.error?.code) || 'RPC_FAILED';
-              if (valid()) setObservation({ scope: captured, value: null, loading: false, error: code,
+              if (valid()) publishObservation({ value: null, loading: false, error: code,
                 diagnostic: lifecycleDiagnostic(reply?.error?.details, code) });
               return;
             }
@@ -2675,17 +3683,19 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
             const { invitation: secret, operation: result, ...status } = reply.value;
             // Host status is already session-owner guarded. Its binding is not a strict operation response.
             if (valid()) {
-              setObservation({ scope: captured, value: status, loading: false, error: '', diagnostic: lifecycleDiagnostic(status) });
+              request.value = status;
+              publishObservation({ value: status, loading: false, error: '', diagnostic: lifecycleDiagnostic(status) });
               setMutationFailure(null);
               if (mutationError.current?.scope === captured && mutationError.current.connection === connection) {
                 mutationError.current = null; setError('');
               }
+              return status;
             }
           } catch (e) {
-            if (valid()) setObservation({ scope: captured, value: null, loading: false, error: /^[A-Z][A-Z0-9_]{0,63}$(?![\s\S])/.test(e.message) ? e.message : 'RPC_FAILED' });
+            if (valid()) publishObservation({ value: null, loading: false, error: /^[A-Z][A-Z0-9_]{0,63}$(?![\s\S])/.test(e.message) ? e.message : 'RPC_FAILED' });
           } finally {
             clearTimeout(request.timeout);
-            if (statusRequest.current === request) { statusRequest.current = null; lastStatus.current = { scope: captured, at: Date.now() }; }
+            if (statusRequest.current === request) { statusRequest.current = null; lastStatus.current = { scope: captured, at: Date.now(), value: request.value }; }
           }
         })();
         return request.promise;
@@ -2694,18 +3704,47 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         if (action === 'status') return observeStatus();
         if (!local || active.current || !mounted.current || scope.current !== captured || connection.isLoopback !== true
           || connection.state.getSnapshot() !== 'connected' || !safeLocalOrigin()) return;
-        const mutation = action !== 'query'; mutationError.current = null;
+        if (action === 'start' || action === 'stop') {
+          const checked = await observeStatus(true);
+          if (!checked || active.current || !mounted.current || scope.current !== captured || connection.isLoopback !== true
+            || connection.state.getSnapshot() !== 'connected' || !safeLocalOrigin()) return;
+          if (action === 'stop' && extra.stopId !== undefined) {
+            if (checked.phase === 'off') { setError(''); return; }
+            if (checked.phase !== 'stopping' || typeof checked.stopId !== 'string' || !UUID.test(checked.stopId) || checked.stopId !== extra.stopId) {
+              setError('AGENT_STOP_NOT_RESUMABLE'); return;
+            }
+          } else if (checked.phase !== (action === 'start' ? 'off' : 'running')) {
+            setError(checked.phase === 'starting' ? 'AGENT_START_IN_PROGRESS' : checked.phase === 'stopping'
+              ? 'AGENT_STOP_IN_PROGRESS' : checked.phase === 'failed' ? 'AGENT_LIFECYCLE_FAILED' : 'AGENT_SERVICE_PHASE_UNCONFIRMED');
+            return;
+          }
+        }
+        const mutation = !['query', 'communicationCheck', 'discover', 'feedbackPreview'].includes(action); mutationError.current = null;
         if (mutation) {
+          communicationRequest.current += 1; setCommunication(null);
+          lanRequest.current += 1; setLan(null);
+          feedbackRequest.current += 1; setFeedback(null);
           // An in-flight pre-mutation snapshot must not turn the header green while state changes.
           retireStatus(); statusMutation.current = true; setMutationFailure(null);
-          setObservation(previous => ({ scope: captured, value: previous?.scope === captured ? previous.value : null, loading: true, error: '' }));
+          setObservation(previous => ({ scope: captured, value: previous?.scope === captured ? previous.value : null, loading: true, error: '',
+            edits: previous?.scope === captured ? previous.edits : null, waitingForStop: action === 'stop' }));
         }
         const ticket = ++serial.current, abort = new AbortController(), invitationFrame = panelLive.current; active.current = abort;
+        const activity = currentBindingActivity();
+        if (['bind', 'query'].includes(action) && activity?.operationId === extra.operationId && activity.pending && activity.request === null) {
+          activity.request = abort;
+          if (action === 'query' && activity.kind === 'query' && !Number.isFinite(activity.startedAt)) {
+            activity.startedAt = Date.now(); setBindingProgress({ item: activity, elapsed: 0 });
+          }
+        }
         const valid = () => mounted.current && scope.current === captured && ticket === serial.current && panelLive.current?.connection === connection
           && connection.isLoopback === true && connection.state.getSnapshot() === 'connected' && safeLocalOrigin();
-        const timeout = setTimeout(() => {
+        // Leaving this connection/scope still cancels the wait. A live stop
+        // instead awaits the original Host teardown, not the general RPC timer.
+        const timeout = action === 'stop' ? null : setTimeout(() => {
           if (deadline.current === timeout) deadline.current = null;
           if (valid()) {
+            recordBindingRequest(action, extra.operationId, abort, null, null, 'WAIT_TIMEOUT');
             serial.current += 1; setBusy(false); setError('WAIT_TIMEOUT');
             if (mutation) { mutationError.current = { scope: captured, connection }; statusMutation.current = false; void observeStatus(true); }
           }
@@ -2718,8 +3757,8 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
           const reply = await connection.rpc.call('/dualtransfer-rpc', 'agent', { action, payload: { sessionId, ...extra } }, abort.signal);
           if (reply?.ok !== true) {
             const code = diagnosticCode(reply?.error?.code) || 'RPC_FAILED';
-            if (mutation && valid()) setMutationFailure({ scope: captured, connection, request: ticket,
-              diagnostic: lifecycleDiagnostic(reply?.error?.details, code) });
+            if (mutation && valid() && !(action === 'stop' && extra.stopId !== undefined && code === 'AGENT_STOP_NOT_RESUMABLE'))
+              setMutationFailure({ scope: captured, connection, request: ticket, diagnostic: lifecycleDiagnostic(reply?.error?.details, code) });
             throw new Error(code);
           }
           if (reply.value?.protocol !== 'agent-only-v1' || reply.value.agentOnly !== true) throw new Error('INVALID_RESPONSE');
@@ -2727,11 +3766,10 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
           const chosenResult = action === 'query' || action === 'bind' ? parse({ ok: true, value: result }, extra.operationId, true) : null;
           if (valid()) {
             // Query and mutation replies project the requested operation, not the global current binding.
-            // Only the independent status observer may publish the header snapshot.
+            // Only the independent status observer may publish readiness authority.
             // A read-only query projection must never retire or replace the persistent binding retry attempt.
-            if (action !== 'query') retryBinding.current = status.binding || null;
-            const item = currentBindingActivity();
-            if (item && item.operationId === status.binding?.operationId) item.error = '';
+            if (mutation) retryBinding.current = status.binding || null;
+            recordBindingRequest(action, extra.operationId, abort, status, chosenResult);
             if (chosenResult && selected.current?.scope === captured && selected.current.id === extra.operationId) setOperation(chosenResult);
             if (action === 'invite' && currentPanel(invitationFrame, 'connection')) captureInvitation(secret);
             if (action === 'stop' || action === 'connect' || action === 'reject' || action === 'forget') retireInvitation();
@@ -2741,11 +3779,14 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         } catch (e) {
           if (valid()) {
             if (mutation) mutationError.current = { scope: captured, connection };
-            setError(/^[A-Z][A-Z0-9_]{0,63}$(?![\s\S])/.test(e.message) ? e.message : 'RPC_FAILED');
+            const code = /^[A-Z][A-Z0-9_]{0,63}$(?![\s\S])/.test(e.message) ? e.message : 'RPC_FAILED';
+            recordBindingRequest(action, extra.operationId, abort, null, null, code);
+            setError(code);
           }
         }
         finally {
-          clearTimeout(timeout); if (deadline.current === timeout) deadline.current = null; if (active.current === abort) active.current = null;
+          if (timeout !== null) { clearTimeout(timeout); if (deadline.current === timeout) deadline.current = null; }
+          if (active.current === abort) active.current = null;
           if (valid()) {
             setBusy(false);
             if (mutation) { statusMutation.current = false; void observeStatus(true); }
@@ -2757,7 +3798,14 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         setObservation(null); setMutationFailure(null); setInvitation(null); setError(''); setBusy(false);
         selected.current = null; retryBinding.current = null; setSelection(null); setOperation(null); setInvalidQuery(false); setDraft({ scope: captured, value: '' });
         if (local) void perform('status');
+        const poll = () => {
+          if (document.visibilityState !== 'hidden' && !active.current && !panelRequest.current) void observeStatus(false, true);
+        };
+        const timer = local ? setInterval(poll, 2000) : null;
+        if (local) document.addEventListener('visibilitychange', poll);
         return () => {
+          if (timer !== null) clearInterval(timer);
+          if (local) document.removeEventListener('visibilitychange', poll);
           mounted.current = false; serial.current += 1; retireStatus(); statusMutation.current = false; selected.current = null; retryBinding.current = null;
           if (deadline.current !== null) { clearTimeout(deadline.current); deadline.current = null; }
           const request = active.current; active.current = null; request?.abort();
@@ -2777,20 +3825,20 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         } catch { setError('OPERATION_ID_NOT_RETAINED'); return false; }
       }
       function requestBinding(operationId) {
-        selectOperation(operationId);
-        const pending = perform('bind', { operationId, confirm: true });
-        if (active.current && selected.current?.scope === captured) {
-          clearBindingActivity();
-          const item = { scope: captured, connection, operationId, startedAt: Date.now(), request: active.current, pending: true, error: '', kind: 'bind' };
-          bindingActivity.current = item; setBindingProgress({ item, elapsed: 0 });
-        }
-        return pending;
+        if (!canBindHere()) return;
+        selectOperation(operationId); clearBindingActivity();
+        const item = { scope: captured, connection, operationId, startedAt: Date.now(), request: null, pending: true, error: '', kind: 'bind' };
+        bindingActivity.current = item; setBindingProgress({ item, elapsed: 0 });
+        return perform('bind', { operationId, confirm: true });
       }
       async function bind() {
         if (!canBindHere() || window.confirm(t('confirmAgentBind')) !== true || !canBindHere()) return;
         let operationId, retained;
+        const latest = dataRefs.current?.observation;
+        const current = latest?.scope === captured && !latest.loading && !latest.error ? latest.value?.binding : null;
         try {
-          operationId = window.localStorage.getItem(key);
+          operationId = current?.protocol === 'operation-v1' && UUID.test(current.operationId || '')
+            ? current.operationId : window.localStorage.getItem(key);
           retained = UUID.test(operationId || '');
           if (!retained) operationId = window.crypto.randomUUID();
         } catch { setError('OPERATION_ID_NOT_RETAINED'); return; }
@@ -2803,7 +3851,11 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
           || retryBinding.current !== result.status.binding || retryBinding.current?.operationId !== operationId
           || result.operation?.operationId !== operationId || result.operation.phase !== 'settled'
           || result.operation.waitCancelled !== false || !['confirmed', 'failed', 'cancelled', 'superseded'].includes(result.operation.status)
-          || result.status.phase !== 'running' || bindingAssessment(result.status, operationId) !== 'invalid') return;
+          || result.status.phase !== 'running' || !(bindingAssessment(result.status, operationId) === 'invalid'
+            || bindingAssessment(result.status, operationId) === 'retired' && result.operation.status !== 'cancelled'
+              && result.status.binding.phase === 'settled' && ['confirmed', 'failed', 'superseded'].includes(result.status.binding.status)
+              && result.status.binding.bound === false && result.status.binding.localReady === false
+              && result.status.binding.dispatchReady === false)) return;
         let replacement;
         try {
           if (window.localStorage.getItem(key) !== operationId) return;
@@ -2815,7 +3867,7 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         await requestBinding(replacement);
       }
       async function connect() {
-        if (!canConnect() || connectFormScope === captured) return;
+        if (!canSubmitConnect() || connectFormScope === captured) return;
         connectInput.current = { scope: captured, invitation: '', host: '', port: '' };
         setError(''); setConnectFormScope(captured);
       }
@@ -2823,15 +3875,29 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         return local && !busy && !active.current && mounted.current && scope.current === captured && value?.phase === 'running'
           && connection.isLoopback === true && connection.state.getSnapshot() === 'connected' && safeLocalOrigin();
       }
+      function canEditConnect(frame = panelFrame) {
+        return !busy && !active.current && panel.editLifecycle === editLifecycle && editLifecycle?.phase === 'running'
+          && currentEditPanel(frame, 'connection');
+      }
+      function canSubmitConnect() {
+        const snapshot = freshConnectionStatus();
+        return canEditConnect() && snapshot?.phase === 'running' && matchesConnectionPair(snapshot.peer, editLifecycle.pair);
+      }
+      function canForgetDevice() { return !!editLifecycle?.pair && canSubmitConnect(); }
+      function forgetDevice() {
+        if (canForgetDevice() && window.confirm(t('confirmForget')) && canForgetDevice())
+          return perform('forget', { pairingId: editLifecycle.pair.pairingId, confirm: true });
+      }
       function changeConnectField(field, event) {
-        if (!canConnect() || connectInput.current?.scope !== captured || typeof event.target.value !== 'string') return;
+        if (!canEditConnect() || connectInput.current?.scope !== captured || typeof event.target.value !== 'string') return;
         connectInput.current[field] = event.target.value;
+        refreshConnectPreview();
       }
       function closeConnect() {
         importTicket.current += 1; connectInput.current = null; setConnectFormScope(null); setConnectPreview(null); setConnectAdvanced(false); setError('');
       }
       async function submitConnect() {
-        if (!canConnect() || connectFormScope !== captured || connectInput.current?.scope !== captured) return;
+        if (!canSubmitConnect() || connectFormScope !== captured || connectInput.current?.scope !== captured) return;
         const { invitation: text, host, port: portText } = connectInput.current;
         if (!text) { setError('INVITATION_REQUIRED'); return; }
         if (!readInvitation(text)) { closeConnect(); setError('INVITATION_INVALID_OR_EXPIRED'); return; }
@@ -2839,7 +3905,7 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         if (!/^[0-9]{1,5}$(?![\s\S])/.test(portText) || Number(portText) < 1 || Number(portText) > 65535) { setError('INVALID_PORT'); return; }
         const form = connectInput.current, ticket = importTicket.current;
         if (window.confirm(t('confirmConnect')) !== true) { closeConnect(); return; }
-        if (!currentPanel(panelFrame, 'connection') || !canConnect() || connectInput.current !== form || importTicket.current !== ticket) return;
+        if (!canSubmitConnect() || connectInput.current !== form || importTicket.current !== ticket) return;
         if (!readInvitation(text)) { closeConnect(); setError('INVITATION_INVALID_OR_EXPIRED'); return; }
         closeConnect();
         await perform('connect', { invitation: text, host, port: Number(portText), confirm: true });
@@ -2912,7 +3978,7 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
       }
       function currentInvitation() {
         const secret = invitationSecret.current;
-        return currentPanel(panelFrame, 'connection') && !busy && !active.current && !error && running && invitation && secret?.scope === captured
+        return currentPanel(panelFrame, 'connection') && !busy && !active.current && !error && freshConnectionStatus()?.phase === 'running' && invitation && secret?.scope === captured
           && secret.connection === connection && secret.epoch === panelFrame.epoch && secret.expiresAt === invitation.expiresAt && readInvitation(secret.text) ? secret : null;
       }
       const invitationHost = endpointSeen.has(inviteUI.host) ? inviteUI.host : endpointAddresses[0]?.address || '';
@@ -2931,7 +3997,7 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         setConnectPreview({ host: input.host, port: input.port, expiresAt: readInvitation(input.invitation)?.expiresAt || null });
       }
       function importInvitation(text) {
-        if (!currentPanel(panelFrame, 'connection') || !canConnect() || connectFormScope !== captured || connectInput.current?.scope !== captured) return;
+        if (!canEditConnect() || connectFormScope !== captured || connectInput.current?.scope !== captured) return;
         try {
           if (typeof text !== 'string' || text.length > 8192) throw new Error();
           let bytes = 0; for (const char of text) { const cp = char.codePointAt(0); bytes += cp <= 127 ? 1 : cp <= 2047 ? 2 : cp <= 65535 ? 3 : 4; }
@@ -2949,17 +4015,17 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         }
       }
       function pasteInvitation(event) {
-        if (!currentPanel(panelFrame, 'connection') || !canConnect() || connectFormScope !== captured) return;
+        if (!canEditConnect() || connectFormScope !== captured) return;
         event.preventDefault?.();
         try { importInvitation(event.clipboardData.getData('text/plain')); } catch { setError('INVITATION_INVALID_OR_EXPIRED'); }
       }
       async function readInvitationClipboard() {
-        if (!currentPanel(panelFrame, 'connection') || !canConnect() || connectFormScope !== captured || typeof window.navigator?.clipboard?.readText !== 'function') return;
+        if (!canEditConnect() || connectFormScope !== captured || typeof window.navigator?.clipboard?.readText !== 'function') return;
         const frame = panelFrame, form = connectInput.current, ticket = ++importTicket.current;
         try {
           const text = await window.navigator.clipboard.readText();
-          if (ticket === importTicket.current && connectInput.current === form && currentPanel(frame, 'connection') && canConnect()) importInvitation(text);
-        } catch { if (ticket === importTicket.current && connectInput.current === form && currentPanel(frame, 'connection')) setError('CLIPBOARD_UNAVAILABLE'); }
+          if (ticket === importTicket.current && connectInput.current === form && canEditConnect(frame)) importInvitation(text);
+        } catch { if (ticket === importTicket.current && connectInput.current === form && currentEditPanel(frame, 'connection')) setError('CLIPBOARD_UNAVAILABLE'); }
       }
       React.useEffect(() => {
         const secret = invitationSecret.current;
@@ -2975,7 +4041,7 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         const form = connectInput.current;
         if (!connectPreview?.expiresAt || !form || connectFormScope !== captured) return;
         const timer = setTimeout(() => {
-          if (connectInput.current !== form || !currentPanel(panelFrame, 'connection')) return;
+          if (connectInput.current !== form || !currentEditPanel(panelFrame, 'connection')) return;
           closeConnect(); setError('INVITATION_INVALID_OR_EXPIRED');
         }, Math.max(0, connectPreview.expiresAt - Date.now()));
         return () => clearTimeout(timer);
@@ -2995,6 +4061,11 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         const binding = snapshot?.binding;
         if (!UUID.test(operationId || '') || binding?.operationId !== operationId || binding.protocol !== 'operation-v1') return null;
         const stage = binding.bindingStageOperationId === operationId ? binding.bindingStage : null;
+        // A progress marker is not readiness authority. A settled, explicitly live binding wins over an old attempt's stage.
+        if (binding.phase === 'settled' && binding.status === 'confirmed' && snapshot.phase === 'running'
+          && binding.bound === true && binding.localReady === true && binding.dispatchReady === true
+          && snapshot.peer?.localReady === true && snapshot.peer.peerReady === true) return 'ready';
+        if (['failed', 'retired'].includes(stage)) return stage;
         if (['queued', 'acquiring-owner', 'draining-previous', 'resolving-agent', 'persisting-session', 'opening-core',
           'registering-tools', 'initializing-reader', 'committing-binding', 'publishing-readiness'].includes(stage)) return stage;
         if (binding.phase !== 'settled' || !['confirmed', 'failed', 'cancelled', 'superseded'].includes(binding.status)) return 'verify';
@@ -3007,33 +4078,83 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         if (binding.status === 'confirmed' && binding.dispatchReady === true && peer?.localReady === true && peer.peerReady === true) return 'ready';
         return 'verify';
       }
+      function localBindingFinished(snapshot, operationId) {
+        const binding = snapshot?.binding;
+        return UUID.test(operationId || '') && binding?.operationId === operationId && binding.protocol === 'operation-v1'
+          && snapshot.phase === 'running' && binding.phase === 'settled' && binding.status === 'confirmed'
+          && binding.bound === true && binding.localReady === true
+          && (binding.bindingStageOperationId !== operationId || !binding.bindingStage || ['ready', 'waiting-peer'].includes(binding.bindingStage));
+      }
+      function completeBindingActivity(item, stage) {
+        if (currentBindingActivity() !== item) return;
+        if (bindingClock.current !== null) clearTimeout(bindingClock.current);
+        bindingClock.current = null;
+        if (!item.completedAt) item.completedAt = Date.now();
+        item.completedStage = stage;
+        setBindingProgress({ item, elapsed: Number.isFinite(item.startedAt) ? Math.max(0, Math.floor((item.completedAt - item.startedAt) / 1000)) : null });
+      }
+      function recordBindingRequest(action, operationId, request, status, result, failure = '') {
+        const item = currentBindingActivity();
+        if (!['bind', 'query'].includes(action) || !item || item.operationId !== operationId || item.request !== request) return;
+        item.pending = false; item.error = failure;
+        if (failure) { completeBindingActivity(item, failure === 'WAIT_TIMEOUT' ? 'timeout' : 'failed'); return; }
+        if (result) {
+          // The strict operation reply belongs to this request; the global binding may belong to another operation.
+          item.resultSnapshot = { ...status, binding: { ...(status.binding?.operationId === operationId ? status.binding : null), ...result } };
+          item.resultObservation = dataRefs.current?.observation;
+          if (['failed', 'cancelled', 'superseded'].includes(result.status)) {
+            item.error = result.errorCode || ''; completeBindingActivity(item, 'failed'); return;
+          }
+          if (bindingAssessment(item.resultSnapshot, operationId) === 'ready') { completeBindingActivity(item, 'ready'); return; }
+          if (result.status === 'unknown') { completeBindingActivity(item, 'unknown'); return; }
+          if (result.waitCancelled === true || result.phase === 'settled' && !result.bindingStage
+            && !['ready', 'waiting-peer'].includes(bindingAssessment(item.resultSnapshot, operationId))) { completeBindingActivity(item, 'verify'); return; }
+        }
+        setBindingProgress(previous => previous?.item === item ? { ...previous } : previous);
+      }
+      function bindingActivitySnapshot(item) {
+        const latest = dataRefs.current?.observation;
+        if (latest?.scope === captured && latest !== item.resultObservation && !latest.loading && !latest.error
+          && latest.value?.binding?.operationId === item.operationId
+          && (!item.completedAt || localBindingFinished(latest.value, item.operationId)
+            || ['ready', 'failed', 'retired', 'invalid'].includes(bindingAssessment(latest.value, item.operationId)))) return latest.value;
+        return item.resultSnapshot;
+      }
       function bindingStage() {
         const item = currentBindingActivity();
-        const assessment = bindingAssessment(value, item?.operationId ?? value?.binding?.operationId);
-        if (!item) return assessment === 'ready' && !ready ? 'verify' : assessment;
-        const failure = item.pending ? error : item.error;
-        if (failure) return failure === 'WAIT_TIMEOUT' ? 'timeout' : 'failed';
-        if (ready && selectedId === item.operationId) return 'ready';
-        if (busy && active.current === item.request) return item.kind === 'query' ? 'checking' : 'registering';
-        if (assessment) return assessment === 'ready' ? 'verify' : assessment;
-        const current = operation?.operationId === item.operationId ? operation : null;
+        if (!item) return bindingAssessment(value, value?.binding?.operationId);
+        if (item.error) return item.error === 'WAIT_TIMEOUT' ? 'timeout' : 'failed';
+        if (item.pending) return item.kind === 'query' ? 'checking' : 'registering';
+        const snapshot = bindingActivitySnapshot(item), current = item.resultSnapshot?.binding || snapshot?.binding;
         if (['failed', 'cancelled', 'superseded'].includes(current?.status)) return 'failed';
-        return 'verify';
+        if (current?.status === 'unknown') return 'unknown';
+        return bindingAssessment(snapshot, item.operationId) || item.completedStage || 'verify';
       }
       function bindingStageName(stage) {
         return ({ registering: t('bindingLocal'), checking: t('bindingChecking'), 'waiting-peer': t('bindingPeer'), timeout: t('bindingTimeout'),
-          invalid: t('bindingInvalid'), failed: t('bindingFailed'), verify: t('bindingVerify'), ready: t('agentReady'), queued: t('bindingQueued'), 'acquiring-owner': t('bindingOwner'),
+          invalid: t('bindingInvalid'), failed: t('bindingFailed'), unknown: t('operationNotFound'), verify: t('bindingVerify'), ready: t('agentReady'), queued: t('bindingQueued'), 'acquiring-owner': t('bindingOwner'),
           'draining-previous': t('bindingDrain'), 'resolving-agent': t('bindingResolve'), 'persisting-session': t('bindingPersist'),
           'opening-core': t('bindingCore'), 'registering-tools': t('bindingTools'), 'initializing-reader': t('bindingReader'),
           'committing-binding': t('bindingCommit'), 'publishing-readiness': t('bindingPublish'), retired: t('bindingRetired') })[stage] || t('bindingLocal');
       }
       function queryBindingActivity() {
-        const item = currentBindingActivity();
-        if (!item || busy || active.current || panelRequest.current || !UUID.test(item.operationId)) return;
-        selectOperation(item.operationId);
-        const pending = perform('query', { operationId: item.operationId });
-        if (active.current) { item.request = active.current; item.pending = true; item.error = ''; item.kind = 'query'; setBindingProgress(previous => previous?.item === item ? { ...previous } : previous); }
-        return pending;
+        if (!canBindHere() || panelRequest.current) return;
+        let item = currentBindingActivity();
+        const latest = dataRefs.current?.observation;
+        const binding = latest?.scope === captured && !latest.loading && !latest.error ? latest.value?.binding : null;
+        const operationId = item?.pending && item.kind === 'bind' ? item.operationId
+          : binding?.protocol === 'operation-v1' && UUID.test(binding.operationId || '') ? binding.operationId
+            : item && item.kind !== 'observed' && Number.isFinite(item.startedAt) ? item.operationId : null;
+        if (!UUID.test(operationId || '')) return;
+        if (!item || item.operationId !== operationId || item.completedAt || !Number.isFinite(item.startedAt)) {
+          clearBindingActivity();
+          item = { scope: captured, connection, operationId, startedAt: null, request: null, pending: false, error: '', kind: 'query' };
+          bindingActivity.current = item; setBindingProgress({ item, elapsed: null });
+        } else if (item.kind === 'observed') item.kind = 'query';
+        selectOperation(operationId);
+        item.request = null; item.pending = true; item.error = '';
+        setBindingProgress(previous => previous?.item === item ? { ...previous } : previous);
+        return perform('query', { operationId });
       }
       const dataRefs = React.useRef(null);
       dataRefs.current = { records, policySnapshot, preview, agent: value, observation: currentObservation, owner: businessOwner };
@@ -3247,37 +4368,62 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
       const summaryCause = summaryDiagnostic?.rootCause || summaryDiagnostic?.bindingRootCause;
       const summaryCode = summaryCause?.code || summaryDiagnostic?.resourceErrorCode || summaryDiagnostic?.errorCode;
       const knownUnbound = value?.binding?.bound === false && value.binding.localReady === false && value.binding.dispatchReady === false;
-      const headerStage = !local ? null : !currentObservation || currentObservation.loading ? 'observing'
+      const canonicalStage = !local ? null : !currentObservation || currentObservation.loading ? 'observing'
         : observationError || !['off', 'running'].includes(value?.phase) ? 'verify'
           : bindingAssessment(value, value?.binding?.operationId) ?? (knownUnbound ? null : 'verify');
-      const ready = local && !currentObservation?.loading && !observationError && running && headerStage === 'ready';
+      // Connection authority is canonical; a single request keeps its own result and elapsed display.
+      const ready = local && !currentObservation?.loading && !observationError && running && canonicalStage === 'ready';
+      const bindingItem = currentBindingActivity();
+      const currentBindingId = !currentObservation?.loading && !observationError && value?.binding?.protocol === 'operation-v1'
+        && UUID.test(value.binding.operationId || '') ? value.binding.operationId : null;
+      const headerActivity = bindingItem && (!currentBindingId || bindingItem.operationId === currentBindingId
+        || bindingItem.pending && bindingItem.kind === 'bind') ? bindingItem : null, headerStage = canonicalStage;
+      const requestStage = headerActivity ? bindingStage() : null, requestResult = headerActivity?.resultSnapshot?.binding;
+      const displayStage = requestStage && !ready ? requestStage : headerStage;
+      const showBindingElapsed = !!headerActivity && !ready
+        && !['ready', 'invalid', 'failed', 'retired', 'timeout', 'verify', 'unknown'].includes(requestStage)
+        && Number.isFinite(headerActivity.startedAt) && bindingProgress?.item === headerActivity
+        && Number.isSafeInteger(bindingProgress.elapsed) && bindingProgress.elapsed >= 0;
+      const bindingError = headerActivity?.error || '';
+      const requestStateLabel = !bindingError && requestStage === 'failed' && ['cancelled', 'superseded'].includes(requestResult?.status)
+        ? t(requestResult.status === 'cancelled' ? 'waitCancelled' : 'superseded') : bindingStageName(requestStage);
+      const requestLabel = `${requestStateLabel}${bindingError ? ` · ${bindingError}` : ''}`;
       const label = !localOrigin ? t('localOnly') : !local ? t('agentConnecting')
-        : !currentObservation || currentObservation.loading ? t('observing') : observationError ? t('agentStatusPending')
-          : statusFailed ? t('lifecycleFailed') : headerStage === 'verify' ? t('agentStatusPending')
-            : ready ? t('agentReady') : headerStage ? bindingStageName(headerStage) : !running ? t('agentOff')
-            : value?.peer?.paired ? t('bindingWaiting') : t('pairingWaiting');
+          : !currentObservation || currentObservation.loading ? t('observing') : observationError ? t('agentStatusPending')
+            : statusFailed ? t('lifecycleFailed') : requestStage && !ready ? requestLabel : headerStage === 'verify' ? t('agentStatusPending')
+              : ready ? t('agentReady') : headerStage ? bindingStageName(headerStage) : !running ? t('agentOff')
+              : value?.peer?.pairingKnown === false ? t('statusUnknown')
+                : value?.peer?.paired ? t('bindingWaiting') : t('pairingWaiting');
       React.useEffect(() => {
         let item = currentBindingActivity();
-        if (!local || !mounted.current || !running && !busy || bindingActivity.current && !item) { clearBindingActivity(); return; }
+        if (!local || !mounted.current || bindingActivity.current && !item) { clearBindingActivity(); return; }
+        if (!running && !busy) { if (!item?.completedAt) clearBindingActivity(); return; }
         const snapshot = value?.binding;
-        if (!item && snapshot && UUID.test(snapshot.operationId || '') && ['pending', 'unconfirmed', 'confirmed'].includes(snapshot.status)
-          && !ready && bindingAssessment(value, snapshot.operationId) !== 'invalid') {
-          item = { scope: captured, connection, operationId: snapshot.operationId, startedAt: Date.now(), request: null, pending: false, error: '', kind: 'observed' };
+        if (item && !item.pending && currentBindingId && (item.operationId !== currentBindingId
+          || item.completedStage === 'ready' && canonicalStage === 'waiting-peer')) {
+          clearBindingActivity();
+          item = { scope: captured, connection, operationId: currentBindingId, startedAt: Date.now(), request: null, pending: false, error: '', kind: 'observed' };
+          bindingActivity.current = item; setBindingProgress({ item, elapsed: 0 });
+        }
+        if (!item && currentBindingId && ['pending', 'unconfirmed', 'confirmed'].includes(snapshot.status)
+          && !ready && bindingAssessment(value, currentBindingId) !== 'invalid') {
+          // This is the start of this view's observation, not the Host's registration start.
+          item = { scope: captured, connection, operationId: currentBindingId, startedAt: Date.now(), request: null, pending: false, error: '', kind: 'observed' };
           bindingActivity.current = item; setBindingProgress({ item, elapsed: 0 });
         }
         if (!item) return;
-        if (item.pending && !busy) { item.pending = false; item.error = error; setBindingProgress(previous => previous?.item === item ? { ...previous } : previous); }
         const stage = bindingStage();
-        if (!stage || ['ready', 'invalid', 'failed', 'retired', 'timeout', 'verify'].includes(stage)) return;
+        if (['ready', 'invalid', 'failed', 'retired', 'timeout', 'unknown', 'verify'].includes(stage)) { completeBindingActivity(item, stage); return; }
+        if (!stage || item.completedAt || !Number.isFinite(item.startedAt)) return;
         let retired = false;
         const tick = () => {
-          if (retired || currentBindingActivity() !== item) return;
+          if (retired || currentBindingActivity() !== item || item.completedAt) return;
           setBindingProgress(previous => previous?.item === item ? { item, elapsed: Math.max(0, Math.floor((Date.now() - item.startedAt) / 1000)) } : previous);
           bindingClock.current = setTimeout(tick, 1000);
         };
         bindingClock.current = setTimeout(tick, 1000);
         return () => { retired = true; if (bindingClock.current !== null) clearTimeout(bindingClock.current); bindingClock.current = null; };
-      }, [captured, connection, local, running, value?.binding, operation, busy, error, bindingProgress?.item, ready]);
+      }, [captured, connection, local, running, value?.binding, operation, busy, error, bindingProgress?.item, ready, currentBindingId]);
       const spinner = React.createElement('svg', { width: 14, height: 14, viewBox: '0 0 24 24', 'aria-hidden': true, 'data-agent-binding-spinner': true },
         React.createElement('circle', { cx: 12, cy: 12, r: 9, fill: 'none', stroke: 'currentColor', strokeWidth: 3, opacity: 0.25 }),
         React.createElement('path', { d: 'M12 3a9 9 0 0 1 9 9', fill: 'none', stroke: 'currentColor', strokeWidth: 3 },
@@ -3297,10 +4443,100 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
             onFocus: event => event.target.select?.(), style: { flex: '1 1 auto', width: 0, minWidth: 0, boxSizing: 'border-box', fontFamily: 'monospace' } }),
           button(kind === 'ip' ? t('copyIp') : t('copyPort'), event => copyEndpoint(text, event), !endpointUsable || busy || !text,
             { 'aria-label': `${kind === 'ip' ? t('copyIp') : t('copyPort')}${text ? ` ${text}` : ''}`, 'data-agent-copy-endpoint': kind })));
-      const pairingId = value?.peer?.pendingPairingId;
+      async function runDiscover() {
+        const frame = panelFrame;
+        if (!currentPanel(frame, 'connection') || !running || value?.peer?.listening !== true) return;
+        const request = ++lanRequest.current;
+        setLan({ scope: captured, epoch: frame.epoch, pairingId: frame.pairingId, state: 'pending', candidates: [] });
+        const reply = await perform('discover', { confirm: true });
+        if (!mounted.current || scope.current !== captured || request !== lanRequest.current || !currentPanel(frame, 'connection')) return;
+        const candidates = reply ? discoveryCandidates(reply.status?.discovery) : null;
+        if (reply && !candidates) setError('INVALID_RESPONSE');
+        setLan({ scope: captured, epoch: frame.epoch, pairingId: frame.pairingId, scanSnapshot: panelLive.current.snapshot,
+          state: candidates ? 'complete' : 'failed', candidates: candidates || [] });
+      }
+      function nearbyPairingObstacle(snapshot) {
+        if (snapshot?.peer?.pairingKnown === true && snapshot.peer.paired === true) return 'lanAlreadyPaired';
+        if (snapshot?.peer?.pendingPairingId != null) return 'lanPairingPending';
+        return snapshot?.phase === 'running' && snapshot.peer?.listening === true
+          && matchesConnectionPair(snapshot.peer, null) ? '' : 'lanStatusUnconfirmed';
+      }
+      async function chooseCandidate(item) {
+        const frame = panelFrame, scan = lanRequest.current;
+        const current = () => currentPanel(frame, 'connection') && canConnect() && scan === lanRequest.current;
+        const notify = notice => setLan(previous => previous?.scope === captured && previous.epoch === frame.epoch
+          && previous.pairingId === frame.pairingId ? { ...previous, notice } : previous);
+        if (!current() || !lanCurrent?.candidates.includes(item) || item.trust !== 'untrusted') return;
+        if (item.expiresAt <= Date.now()) { notify('lanCandidateExpired'); return; }
+        if (item.candidateId) {
+          // A background status request is not a reason to disable the click.
+          // Join that read (or start one), and authorize only its current result.
+          const latest = await observeStatus(true, true);
+          if (!current()) return;
+          const obstacle = nearbyPairingObstacle(latest);
+          if (lastStatus.current?.scope !== captured || lastStatus.current.value !== latest || obstacle) {
+            notify(obstacle || 'lanStatusUnconfirmed'); return;
+          }
+          if (item.expiresAt <= Date.now() || (latest.discovery !== undefined && !discoveryCandidates(latest.discovery)?.some(row =>
+            row.candidateId === item.candidateId && row.deviceId === item.deviceId && row.host === item.host && row.port === item.port))) {
+            notify('lanCandidateExpired'); return;
+          }
+          const pending = perform('connectCandidate', { confirm: true, candidateId: item.candidateId, deviceId: item.deviceId, host: item.host, port: item.port });
+          const request = lanRequest.current;
+          const result = await pending;
+          if (!result && request === lanRequest.current && currentPanel(frame, 'connection')) setLan({ scope: captured,
+            epoch: frame.epoch, pairingId: frame.pairingId, state: 'request-failed', candidates: [] });
+          return result;
+        }
+        importTicket.current += 1; retireInvitation(); closeEndpointUpdate();
+        connectInput.current = { scope: captured, invitation: '', host: item.host, port: String(item.port) };
+        setConnectPreview(null); setConnectAdvanced(false); setConnectFormScope(captured); setError('');
+      }
+      async function runCommunicationCheck() {
+        const frame = panelFrame, peerKey = communicationPeerKey(value);
+        if (!currentPanel(frame, 'diagnostics') || !peerKey || typeof window.crypto?.randomUUID !== 'function') return;
+        const nonce = window.crypto.randomUUID();
+        if (!UUID.test(nonce)) return;
+        const request = ++communicationRequest.current;
+        setCommunication({ scope: captured, peerKey, state: 'pending', result: null });
+        const reply = await perform('communicationCheck', { confirm: true, nonce });
+        if (!mounted.current || scope.current !== captured || request !== communicationRequest.current || !currentPanel(frame, 'diagnostics')) return;
+        if (reply && communicationPeerKey(reply.status) !== peerKey) { setCommunication(null); return; }
+        const result = reply ? communicationResult(reply.status?.communicationCheck, nonce) : null;
+        if (reply && !result) setError('INVALID_RESPONSE');
+        setCommunication({ scope: captured, peerKey, state: result ? 'passed' : 'failed', result });
+      }
+      const nearbyPairing = !currentObservation?.loading && !observationError ? nearbyPairingRequest(value) : null;
+      const pairingId = value?.peer?.nearbyPairing === undefined ? value?.peer?.pendingPairingId : null;
+      function nearbyCode(request) { return request.code.toUpperCase().match(/.{8}/gu).join(' '); }
+      function nearbyRequestLabel(request) { return t(request.role === 'inviter' ? 'lanApprovalIncoming' : 'lanApprovalOutgoing'); }
+      function canAnswerNearbyPairing(request, snapshot, approve) {
+        const pending = nearbyPairingRequest(snapshot);
+        return canConnect() && !viewBusy && !panelRequest.current && !statusMutation.current
+          && pending?.pairingId === request.pairingId && pending.code === request.code && pending.role === request.role
+          && (!approve || !pending.localApproved);
+      }
+      async function answerNearbyPairing(request, approve) {
+        if (!canAnswerNearbyPairing(request, freshConnectionStatus(), approve)) return;
+        if (approve && window.confirm(t('lanApprovalConfirm', { request: nearbyRequestLabel(request), code: nearbyCode(request) })) !== true) return;
+        // A person can take longer than one refresh to compare codes. Re-read
+        // after the dialog, but never apply the answer to a replacement request.
+        if (!canConnect() || viewBusy || panelRequest.current) return;
+        const latest = await observeStatus(true);
+        if (lastStatus.current?.scope !== captured || lastStatus.current.value !== latest
+          || !canAnswerNearbyPairing(request, latest, approve)) return;
+        return perform(approve ? 'approve' : 'reject', { pairingId: request.pairingId, confirm: true });
+      }
+      React.useEffect(() => {
+        if (!nearbyPairing || document.visibilityState === 'hidden'
+          || !canAnswerNearbyPairing(nearbyPairing, freshConnectionStatus(), true)
+          || !claimNearbyPairingPrompt(connection, nearbyPairing.pairingId)) return;
+        void answerNearbyPairing(nearbyPairing, true);
+      }, [captured, connection, local, value, nearbyPairing, busy, viewBusy]);
       const cardStyle = { display: 'flex', flexDirection: 'column', gap: 9, padding: 12, border: '1px solid var(--border, #d1d5db)', borderRadius: 10 };
       const card = (title, ...children) => React.createElement('section', { style: cardStyle }, React.createElement('strong', null, title), ...children);
-      const tabs = [['connection', t('tabConnection')], ['project', t('tabProject')], ['history', t('tabHistory')], ['policy', t('tabPolicy')], ['help', t('tabHelp')]];
+      const tabs = [['connection', t('tabConnection')], ['diagnostics', t('tabDiagnostics')], ['project', t('tabProject')], ['history', t('tabHistory')], ['policy', t('tabPolicy')], ['help', t('tabHelp')]]
+        .filter(([id]) => workspace || !['project', 'history'].includes(id));
       const importantStyle = { padding: 12, border: '2px solid currentColor', borderInlineStartWidth: 6, borderRadius: 9, background: 'Canvas', color: 'CanvasText', opacity: 1, fontSize: 13, fontWeight: 600, lineHeight: 1.65 };
       const receiptNotice = React.createElement('aside', { role: 'note', 'aria-label': t('receiptImportantTitle'), 'data-agent-receipt-notice': true, style: importantStyle },
         React.createElement('strong', null, React.createElement('span', { 'aria-hidden': true }, 'ⓘ '), t('receiptImportantTitle')),
@@ -3323,20 +4559,67 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
       const readinessLayers = [['running', observedLayers ? value.phase === 'running' : undefined],
         ['bound', observedLayers ? value.binding?.bound : undefined], ['localReady', observedLayers ? value.binding?.localReady : undefined],
         ['peerReady', observedLayers ? value.peer?.peerReady : undefined], ['dispatchReady', observedLayers ? value.binding?.dispatchReady : undefined]];
-      const connectionPage = React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
-        React.createElement('p', { style: { margin: 0, lineHeight: 1.6 } }, t('agentHelp')),
+      const communicationCurrent = observedLayers && communication?.scope === captured
+        && communication.peerKey === communicationPeerKey(value) ? communication : null;
+      const firstUse = [['started', 'firstUseStarted', observedLayers ? value.phase === 'running' : undefined],
+        ['paired', 'firstUsePaired', observedLayers && value.peer?.pairingKnown !== false ? value.peer?.paired : undefined],
+        ['targets', 'firstUseTargets', observedLayers && typeof value.binding?.localReady === 'boolean' && typeof value.peer?.peerReady === 'boolean'
+          ? value.binding.localReady && value.peer.peerReady : undefined],
+        ['roundTrip', 'firstUseRoundTrip', communicationCurrent ? communicationCurrent.state === 'passed' : undefined]];
+      const lanView = observedLayers && running && lan?.scope === captured && lan.epoch === panelFrame.epoch
+        && lan.pairingId === panelFrame.pairingId ? lan : null;
+      // A later scan on the other device can fill the already-open list. Do not
+      // replace a just-completed scan with the status snapshot it started from.
+      const lanCurrent = lanView?.state === 'complete' && value !== lanView.scanSnapshot && value.discovery !== undefined
+        ? { ...lanView, candidates: discoveryCandidates(value.discovery) || [] } : lanView;
+      const lanObstacle = nearbyPairingObstacle(value);
+      const diagnosticsPage = React.createElement('div', { 'data-agent-diagnostics-page': true, style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        button(t('refresh'), () => perform('status'), undefined, { 'data-agent-diagnostics-refresh': true }),
         failureBlock(canonicalDiagnostic, 'status'), failureBlock(immediateDiagnostic, 'mutation'),
         card(t('readinessHeading'), ...readinessLayers.map(([layer, flag], index) => React.createElement('div', {
           key: layer, 'data-agent-readiness-layer': layer, 'data-agent-readiness-value': typeof flag === 'boolean' ? flag : 'unknown',
         }, `${t('readinessLayers').split(' / ')[index]}: ${t(flag === true ? 'readinessYes' : flag === false ? 'readinessNo' : 'readinessUnknown')}`))),
+        card(t('firstUseHeading'), ...firstUse.map(([step, label, flag]) => React.createElement('div', {
+          key: step, 'data-agent-first-use-step': step, 'data-agent-first-use-value': typeof flag === 'boolean' ? flag : 'unknown',
+        }, `${t(label)}: ${t(flag === true ? 'readinessYes' : flag === false ? 'readinessNo' : 'readinessUnknown')}`)),
+        button(t('communicationRun'), runCommunicationCheck, !local || busy || !running || !observedLayers || !communicationPeerKey(value),
+          { 'data-agent-communication-check': true }),
+        React.createElement('div', { role: 'status', 'data-agent-communication-result': communicationCurrent?.state || 'unverified' },
+          communicationCurrent?.state === 'passed' ? t('communicationSuccess', { ms: Math.round(communicationCurrent.result.roundTripMs) })
+            : communicationCurrent?.state === 'failed' && error === 'AGENT_COMMUNICATION_CHECK_UNSUPPORTED' ? t('communicationUnsupported')
+              : t(communicationCurrent?.state === 'pending' ? 'communicationPending' : communicationCurrent?.state === 'failed' ? 'communicationFailed' : 'communicationUnverified')),
+        React.createElement('small', null, t('communicationAgentSeparate'))));
+      const waitingForStop = local && busy && currentObservation?.waitingForStop === true;
+      const stoppingLabel = locale === 'zh-CN' ? '正在关闭…' : locale === 'zh-TW' ? '正在關閉…' : 'Stopping…';
+      const canContinueStop = observedLayers && !waitingForStop && value.phase === 'stopping' && typeof value.stopId === 'string' && UUID.test(value.stopId);
+      const endpointDraftVisible = endpointForm && currentEndpointDraft(endpointForm);
+      const connectionPage = React.createElement('div', { 'data-agent-connection-page': true, style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        React.createElement('p', { style: { margin: 0, lineHeight: 1.6 } }, t('agentHelp')),
         card(t('serviceHeading'), React.createElement('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
-          button(t('refresh'), () => perform('status')),
-          running ? button(t('agentStop'), () => { if (window.confirm(t('confirmStop'))) { clearBindingActivity(); return perform('stop', { confirm: true }); } })
-            : button(t('agentStart'), () => { if (window.confirm(t('confirmStart'))) return perform('start', { confirm: true }); }))),
-        card(t('deviceHeading'), React.createElement('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
-          button(t('inviteCreate'), () => { if (window.confirm(t('confirmInvite'))) return perform('invite', { confirm: true }); }, !local || busy || !running),
-          button(t('peerConnect'), connect, !local || busy || !running || connectFormScope === captured)),
-          connectFormScope === captured && local && running ? React.createElement('div', {
+          button(t('refresh'), () => perform('status'), undefined, { 'data-agent-connection-refresh': true }),
+          waitingForStop ? button(stoppingLabel, () => {}, true)
+            : observedLayers && (value.phase === 'running' || canContinueStop)
+              ? button(t(canContinueStop ? 'agentContinueStop' : 'agentStop'), () => {
+                if (canContinueStop) {
+                  if (window.confirm(t('confirmContinueStop'))) return perform('stop', { confirm: true, stopId: value.stopId });
+                } else if (window.confirm(t('confirmStop'))) { clearBindingActivity(); return perform('stop', { confirm: true }); }
+              })
+              : observedLayers && value.phase === 'off'
+                ? button(t('agentStart'), () => { if (window.confirm(t('confirmStart'))) return perform('start', { confirm: true }); })
+                : button(value?.phase === 'starting' ? (locale === 'zh-CN' ? '正在开启…' : locale === 'zh-TW' ? '正在開啟…' : 'Starting…')
+                  : value?.phase === 'stopping' ? stoppingLabel : t('statusUnknown'), () => {}, true))),
+        card(t('deviceHeading'), React.createElement('div', { 'data-agent-pair-layers': true, style: { display: 'flex', gap: 10, flexWrap: 'wrap' } },
+          ...[['paired', observedLayers && value.peer?.pairingKnown !== false ? value.peer?.paired : undefined],
+            ['connected', observedLayers ? value.peer?.connected : undefined]].map(([layer, flag]) => React.createElement('span', {
+              key: layer, 'data-agent-pair-layer': layer, 'data-agent-pair-value': typeof flag === 'boolean' ? flag : 'unknown',
+            }, t(layer === 'paired' ? flag === true ? 'pairPaired' : flag === false ? 'pairNotPaired' : 'pairUnknown'
+              : flag === true ? 'linkConnected' : flag === false ? 'linkDisconnected' : 'linkUnknown')))),
+          React.createElement('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+          button(t('inviteCreate'), () => {
+            if (canSubmitConnect() && window.confirm(t('confirmInvite')) && canSubmitConnect()) return perform('invite', { confirm: true });
+          }, !canSubmitConnect()),
+          button(t('peerConnect'), connect, !canSubmitConnect() || connectFormScope === captured)),
+          connectFormScope === captured && local && panel.editLifecycle === editLifecycle && editLifecycle?.phase === 'running' ? React.createElement('div', {
             key: `connect-${sessionId}-${panel.epoch}`, role: 'group', 'aria-label': t('peerConnect'), 'data-agent-connect-form': true, style: cardStyle,
           }, React.createElement('strong', null, t('peerConnect')), React.createElement('small', null, t('confirmConnect')),
           React.createElement('textarea', { 'aria-label': t('invitePasteLabel'), 'data-agent-invite-paste': true, value: '', rows: 2,
@@ -3347,23 +4630,23 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
             t('inviteImported', { host: connectPreview.host || t('statusUnknown'), port: connectPreview.port || t('statusUnknown') }), ' ',
             connectPreview.expiresAt ? timestamp(connectPreview.expiresAt) : t('inviteExpired')) : null,
           React.createElement('details', { open: connectAdvanced, 'data-agent-connect-advanced': true, onToggle: event => {
-            if (currentPanel(panelFrame, 'connection')) setConnectAdvanced(event.currentTarget.open === true);
+            if (currentEditPanel(panelFrame, 'connection')) setConnectAdvanced(event.currentTarget.open === true);
           } }, React.createElement('summary', null, t('inviteManual')),
           connectAdvanced ? React.createElement('div', null,
             React.createElement('label', null, t('promptInvitation'), React.createElement('textarea', {
               'aria-label': t('promptInvitation'), 'data-agent-connect-field': 'invitation', value: connectInput.current?.scope === captured ? connectInput.current.invitation : '', rows: 3,
               autoComplete: 'off', autoCapitalize: 'none', spellCheck: false, disabled: !local || busy,
-              onChange: event => { if (currentPanel(panelFrame, 'connection')) { changeConnectField('invitation', event); refreshConnectPreview(); } }, style: { display: 'block', width: '100%', boxSizing: 'border-box' },
+              onChange: event => changeConnectField('invitation', event), style: { display: 'block', width: '100%', boxSizing: 'border-box' },
             })), React.createElement('label', null, t('promptHost'), React.createElement('input', {
               type: 'text', 'aria-label': t('promptHost'), 'data-agent-connect-field': 'host', value: connectInput.current?.scope === captured ? connectInput.current.host : '',
               autoComplete: 'off', autoCapitalize: 'none', spellCheck: false, disabled: !local || busy,
-              onChange: event => { if (currentPanel(panelFrame, 'connection')) { changeConnectField('host', event); refreshConnectPreview(); } }, style: { display: 'block', width: '100%', boxSizing: 'border-box' },
+              onChange: event => changeConnectField('host', event), style: { display: 'block', width: '100%', boxSizing: 'border-box' },
             })), React.createElement('label', null, t('promptPort'), React.createElement('input', {
               type: 'text', inputMode: 'numeric', 'aria-label': t('promptPort'), 'data-agent-connect-field': 'port', value: connectInput.current?.scope === captured ? connectInput.current.port : '',
-              autoComplete: 'off', disabled: !local || busy, onChange: event => { if (currentPanel(panelFrame, 'connection')) { changeConnectField('port', event); refreshConnectPreview(); } },
+              autoComplete: 'off', disabled: !local || busy, onChange: event => changeConnectField('port', event),
               style: { display: 'block', width: '100%', boxSizing: 'border-box' },
             }))) : null), React.createElement('div', { style: { display: 'flex', gap: 6 } },
-            button(t('connectSubmit'), submitConnect, !local || busy || !running), button(t('connectCancel'), closeConnect, false))) : null,
+            button(t('connectSubmit'), submitConnect, !canSubmitConnect()), button(t('connectCancel'), closeConnect, false))) : null,
           invitation ? React.createElement('div', { 'data-agent-invite-ready': true, style: { display: 'flex', flexDirection: 'column', gap: 6 } },
             React.createElement('strong', null, t('inviteHidden')), React.createElement('small', null, t('inviteClipboardWarning')),
             endpointAddresses.length ? React.createElement('label', null, t('inviteChooseHost'), React.createElement('select', { value: invitationHost, 'data-agent-invite-host': true,
@@ -3381,15 +4664,22 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
                 onFocus: event => { if (currentInvitation()) event.target.select?.(); }, style: { width: '100%', boxSizing: 'border-box' } }) : null),
             inviteUI.notice ? React.createElement('small', { role: 'status', 'data-agent-invite-copy-result': true }, inviteUI.notice === 'copied' ? t('copyDone') : t('inviteCopyManual')) : null,
             button(t('inviteHide'), () => retireInvitation())) : inviteUI.notice === 'expired' ? React.createElement('small', { role: 'status' }, t('inviteExpired')) : null,
+          nearbyPairing ? React.createElement('div', { role: 'group', 'aria-label': nearbyRequestLabel(nearbyPairing),
+            'data-agent-nearby-pairing': nearbyPairing.role, style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+            React.createElement('span', { role: 'status' }, nearbyPairing.localApproved ? t('lanApprovalWait') : nearbyRequestLabel(nearbyPairing)),
+            React.createElement('code', null, t('lanApprovalCode', { code: nearbyCode(nearbyPairing) })),
+            React.createElement('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+              button(t('peerApprove'), () => answerNearbyPairing(nearbyPairing, true), !canAnswerNearbyPairing(nearbyPairing, freshConnectionStatus(), true)),
+              button(t('peerReject'), () => answerNearbyPairing(nearbyPairing, false), !canAnswerNearbyPairing(nearbyPairing, freshConnectionStatus(), false)))) : null,
           pairingId ? React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
             React.createElement('span', null, t('fingerprintPending', { fingerprint: value.peer.peerFingerprint || t('fingerprintMissing') })),
             React.createElement('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
               button(t('peerApprove'), () => { if (window.confirm(t('confirmApprove'))) return perform('approve', { pairingId, confirm: true }); }),
               button(t('peerReject'), () => perform('reject', { pairingId, confirm: true })))) : null,
-          value?.peer?.paired ? React.createElement('div', null,
-            React.createElement('small', null, t('peerSaved')),
-            button(t('endpointUpdate'), beginEndpointUpdate, !canUpdateEndpoint(), { 'data-agent-endpoint-update': true }),
-            endpointForm && currentEndpointDraft(endpointForm) ? React.createElement('div', {
+          value?.peer?.paired || endpointDraftVisible ? React.createElement('div', null,
+            value?.peer?.paired ? React.createElement('small', null, t('peerSaved')) : null,
+            value?.peer?.paired ? button(t('endpointUpdate'), beginEndpointUpdate, !canUpdateEndpoint(), { 'data-agent-endpoint-update': true }) : null,
+            endpointDraftVisible ? React.createElement('div', {
               role: 'group', 'aria-label': t('endpointUpdate'), 'data-agent-endpoint-form': true, style: cardStyle,
             }, React.createElement('strong', null, t('endpointUpdate')), React.createElement('small', null, t('endpointUpdateHelp')),
             React.createElement('label', null, t('promptHost'), React.createElement('input', {
@@ -3402,14 +4692,38 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
               style: { display: 'block', width: '100%', boxSizing: 'border-box' },
             })), button(t('endpointUpdateSubmit'), submitEndpointUpdate, !canUpdateEndpoint(), { 'data-agent-endpoint-submit': true }),
             button(t('endpointUpdateCancel'), closeEndpointUpdate, false, { 'data-agent-endpoint-cancel': true })) : null,
-            button(t('peerForget'), () => {
-              if (window.confirm(t('confirmForget'))) return perform('forget', { pairingId: value.peer.pairingId, confirm: true });
-            }, !local || busy || !running || !UUID.test(value.peer.pairingId || ''))) : null),
+            value?.peer?.paired ? button(t('peerForget'), forgetDevice, !canForgetDevice()) : null) : null),
+        React.createElement('section', { 'data-agent-lan-section': true, 'aria-label': t('lanHeading'), style: cardStyle },
+          React.createElement('strong', null, t('lanHeading')), React.createElement('small', null, t('lanExplain')),
+          button(t('lanRun'), runDiscover, !local || busy || !running || !observedLayers || value?.peer?.listening !== true, { 'data-agent-lan-discover': true }),
+          lanCurrent?.state === 'pending' ? React.createElement('div', { role: 'status' }, t('lanScanning')) : null,
+          lanCurrent?.state === 'failed' ? React.createElement('div', { role: 'status' }, t('lanFailed')) : null,
+          lanCurrent?.state === 'request-failed' ? React.createElement('div', { role: 'status' }, t('lanRequestFailed')) : null,
+          lanCurrent?.notice ? React.createElement('div', { role: 'status' }, t(lanCurrent.notice)) : null,
+          lanCurrent?.state === 'complete' && !lanCurrent.candidates.length ? React.createElement('div', { role: 'status', 'data-agent-lan-empty': true }, t('lanNone')) : null,
+          lanObstacle && lanCurrent?.candidates.some(item => item.candidateId) && lanObstacle !== lanCurrent.notice
+            ? React.createElement('small', null, t(lanObstacle)) : null,
+          ...(lanCurrent?.candidates || []).map(item => React.createElement('div', { key: `${item.deviceId}:${item.host}:${item.port}`, 'data-agent-lan-candidate': item.deviceId, style: cardStyle },
+            React.createElement('bdi', null, item.name), React.createElement('small', null, `${item.platform} · ${item.version} · ${t(item.candidateId ? 'lanUntrusted' : 'lanNoRequest')}`),
+            button(t(item.candidateId ? 'lanRequest' : 'lanChoose'), () => chooseCandidate(item),
+              busy || item.expiresAt <= Date.now() || !!item.candidateId && !!lanObstacle, { 'data-agent-lan-choose': item.deviceId }))),
+          lanCurrent?.candidates.some(item => !item.candidateId) ? React.createElement('small', null, t('lanInviteRequired')) : null),
+        React.createElement(SessionManagement, { key: `${sessionId}:${panel.epoch}`,
+          connection, sessionId, locale, workspace, enabled: local && panelOpen && panel.tab === 'connection' && panel.editLifecycle === editLifecycle,
+          gate: () => panel.editLifecycle === editLifecycle && currentEditPanel(panelFrame, 'connection'),
+          paired: observedLayers && value.peer?.pairingKnown !== false ? value.peer?.paired === true : null,
+          connected: observedLayers ? running && value.peer?.connected === true : null,
+          peerDeviceId: observedLayers ? value.peer?.peerDeviceId : null,
+          agentBinding: observedLayers && running && value.binding?.bound === true && value.binding.localReady === true
+            ? { deviceId: value.peer?.deviceId, peerDeviceId: value.peer?.peerDeviceId, sessionId, label: sessionLabel,
+              localReady: true, peerReady: value.peer?.peerReady === true, connected: value.peer?.connected === true } : null,
+          onForget: forgetDevice, canForget: canForgetDevice() }),
+        React.createElement('details', { 'data-agent-connection-notes': true }, React.createElement('summary', null, t('tabHelp')),
         card(t('sessionHeading'), React.createElement('span', null, t('sessionHelp')), React.createElement('small', null, t('bindingHelp'))),
         card(t('tabPolicy'), receiptNotice, React.createElement('span', { 'data-agent-permission-default': true }, t('policyIntro')),
           React.createElement('small', null, t('receiptReasonUnknown')), React.createElement('button', { type: 'button', 'data-agent-policy-entry': true,
             onClick: () => { if (currentPanel(panelFrame, 'connection', false)) choosePanel('policy'); },
-            style: { padding: '7px 10px', alignSelf: 'flex-start' } }, t('tabPolicy'))),
+            style: { padding: '7px 10px', alignSelf: 'flex-start' } }, t('tabPolicy')))),
         React.createElement('section', { role: 'group', 'aria-label': t('localEndpointTitle'), 'data-agent-local-endpoint-info': true, style: cardStyle },
 
           React.createElement('strong', null, t('localEndpointTitle')),
@@ -3421,7 +4735,57 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
           React.createElement('small', null, t('endpointHelp')),
           copyNotice?.scope === captured && copyNotice.endpoint === endpoint && endpointUsable
             ? React.createElement('small', { 'aria-live': 'polite', 'data-agent-endpoint-copy-result': true }, copyNotice.kind === 'copied' ? t('copyDone') : t('copyManual')) : null));
-      const helpPage = React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: 12, lineHeight: 1.65 } },
+      const feedbackDraftCurrent = feedbackDraft?.scope === captured && feedbackDraft.epoch === panelFrame.epoch
+        && panel.editLifecycle === editLifecycle ? feedbackDraft : { scope: captured, epoch: panelFrame.epoch, category: 'blocked', note: '' };
+      const feedbackCurrent = feedback?.scope === captured && feedback.epoch === panelFrame.epoch
+        && feedback.category === feedbackDraftCurrent.category && feedback.note === feedbackDraftCurrent.note ? feedback : null;
+      function changeFeedback(key, event) {
+        if (!currentEditPanel(panelFrame, 'help') || busy || !['category', 'note'].includes(key) || typeof event.target.value !== 'string') return;
+        const next = key === 'note' ? event.target.value.slice(0, 1000) : event.target.value;
+        if (key === 'category' && !['in-use', 'blocked', 'suggestion'].includes(next)) return;
+        feedbackRequest.current++; setFeedback(null);
+        setFeedbackDraft({ ...feedbackDraftCurrent, [key]: next });
+      }
+      async function prepareFeedback() {
+        const frame = panelFrame;
+        if (!currentPanel(frame, 'help') || busy) return;
+        const ticket = ++feedbackRequest.current;
+        const identity = { scope: captured, epoch: frame.epoch, category: feedbackDraftCurrent.category, note: feedbackDraftCurrent.note };
+        setFeedback({ ...identity, state: 'pending' });
+        const returned = await perform('feedbackPreview', { confirm: true, category: identity.category, note: identity.note });
+        if (ticket !== feedbackRequest.current || !currentPanel(frame, 'help')) return;
+        const report = feedbackPreviewResult(returned?.status?.feedbackPreview);
+        setFeedback(report && report.category === identity.category
+          ? { ...identity, state: 'preview', text: JSON.stringify(report, null, 2) }
+          : { ...identity, state: 'failed' });
+      }
+      async function copyFeedback() {
+        const frame = panelFrame, preview = feedbackCurrent, ticket = feedbackRequest.current;
+        if (!currentPanel(frame, 'help') || busy || preview?.state !== 'preview') return;
+        let copied = false;
+        try {
+          if (typeof window.navigator?.clipboard?.writeText === 'function') {
+            await window.navigator.clipboard.writeText(preview.text); copied = true;
+          }
+        } catch { /* The reviewed text remains available for manual copying. */ }
+        if (ticket === feedbackRequest.current && currentPanel(frame, 'help'))
+          setFeedback(previous => previous === preview ? { ...previous, notice: copied ? 'copied' : 'manual' } : previous);
+      }
+      const feedbackContents = React.createElement(React.Fragment, null, React.createElement('small', null, t('feedbackExplain')),
+        React.createElement('label', null, t('feedbackCategory'), React.createElement('select', {
+          value: feedbackDraftCurrent.category, disabled: !local || busy, 'data-agent-feedback-category': true, onChange: event => changeFeedback('category', event),
+        }, ...[['in-use', 'feedbackInUse'], ['blocked', 'feedbackBlocked'], ['suggestion', 'feedbackSuggestion']].map(([key, label]) => React.createElement('option', { key, value: key }, t(label))))),
+        React.createElement('label', null, t('feedbackNote'), React.createElement('textarea', { value: feedbackDraftCurrent.note, maxLength: 1000, rows: 3,
+          disabled: !local || busy, autoComplete: 'off', 'data-agent-feedback-note': true, onChange: event => changeFeedback('note', event) })),
+        button(t('feedbackPrepare'), prepareFeedback, !local || busy, { 'data-agent-feedback-prepare': true }),
+        feedbackCurrent?.state === 'failed' ? React.createElement('small', { role: 'status' }, t('feedbackFailed')) : null,
+        feedbackCurrent?.state === 'preview' ? React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+          React.createElement('textarea', { readOnly: true, rows: 14, value: feedbackCurrent.text, 'aria-label': t('feedbackPreviewLabel'), 'data-agent-feedback-preview': true,
+            onFocus: event => { if (currentPanel(panelFrame, 'help')) event.target.select?.(); } }),
+          button(t('feedbackCopy'), copyFeedback, !local || busy, { 'data-agent-feedback-copy': true }),
+          feedbackCurrent.notice ? React.createElement('small', { role: 'status', 'data-agent-feedback-copy-result': feedbackCurrent.notice },
+            t(feedbackCurrent.notice === 'copied' ? 'feedbackCopied' : 'feedbackManual')) : null) : null);
+      const helpGuide = React.createElement(React.Fragment, null,
         React.createElement('p', { style: { margin: 0 } }, t('helpCompatibility')),
         React.createElement('ol', { style: { margin: 0, paddingInlineStart: 24, display: 'flex', flexDirection: 'column', gap: 12 } },
           React.createElement('li', null, React.createElement('strong', null, t('helpPairTitle')), React.createElement('p', { style: { margin: '4px 0 0' } }, t('helpPairText'))),
@@ -3429,10 +4793,17 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
           React.createElement('li', null, React.createElement('strong', null, t('helpBindTitle')), React.createElement('p', { style: { margin: '4px 0 0' } }, t('helpBindText'))),
           React.createElement('li', null, React.createElement('strong', null, t('helpReadyTitle')), React.createElement('p', { style: { margin: '4px 0 0' } }, t('helpReadyText')))),
         card(t('helpSafetyTitle'), React.createElement('span', null, t('helpSafetyText'))),
-        card(t('helpCloseTitle'), React.createElement('span', null, t('helpCloseText'))),
+        card(t('helpCloseTitle'), React.createElement('span', null, t('helpCloseText'))));
+      const foldHelp = (title, contents) => React.createElement('details', { style: cardStyle },
+        React.createElement('summary', { style: { cursor: 'pointer', fontWeight: 600 } }, title),
+        React.createElement('div', { style: { marginBlockStart: 9, display: 'flex', flexDirection: 'column', gap: 12 } }, contents));
+      const helpPage = React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: 12, lineHeight: 1.65 } },
+        locale === 'zh-CN' ? React.createElement(HelpErrorLookup, { t, card }) : null,
+        locale === 'zh-CN' ? foldHelp(t('feedbackHeading'), feedbackContents) : card(t('feedbackHeading'), feedbackContents),
+        locale === 'zh-CN' ? foldHelp(t('helpGuideTitle'), helpGuide) : helpGuide,
         React.createElement('details', { 'data-agent-diagnostics': true, style: cardStyle },
           React.createElement('summary', { style: { cursor: 'pointer', fontWeight: 600 } }, t('advancedDiagnostics')),
-          queryControl(t, draftValue, event => { if (currentPanel(panelFrame, 'help')) { setDraft({ scope: captured, value: event.target.value }); setInvalidQuery(false); } },
+          queryControl(t, draftValue, event => { if (currentEditPanel(panelFrame, 'help')) { setDraft({ scope: captured, value: event.target.value }); setInvalidQuery(false); } },
             () => { if (currentPanel(panelFrame, 'help')) return queryExisting(); }, !local || busy,
             invalidQuery && draft.scope === captured, selectedId, selectedId && operation?.operationId === selectedId ? operation : null, error === 'NOT_FOUND')));
       function policyName(mode) { return ({ ask: t('policyAsk'), trusted: t('policyTrusted'), deny: t('policyDeny') })[mode] || t('statusUnknown'); }
@@ -3531,50 +4902,79 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         if (panel.tab === 'history') void loadHistory();
         else if (panel.tab === 'policy') void loadPolicy();
       }, [panelOpen, panel.epoch, local]);
+      // Workspace links are view navigation, not operations inside the business panel.
+      const workspaceLink = (tab, text) => React.createElement('button', { type: 'button',
+        'data-dualtransfer-workspace-tab': tab, disabled: !localOrigin || typeof onOpenWorkspace !== 'function',
+        style: { padding: '6px 10px', borderRadius: 6 }, onClick: () => {
+          if (!localOrigin || typeof onOpenWorkspace !== 'function') return;
+          closePanel(panelFrame);
+          onOpenWorkspace(sessionId, tab);
+        } }, text);
       return React.createElement('section', { 'data-plugin': 'dsh-plugin-dualtransfer', 'data-mode': 'agent-only', style: {
-        position: 'relative', display: 'inline-flex', flexWrap: 'nowrap', alignItems: 'center', gap: 6, minWidth: 0, whiteSpace: 'nowrap', fontSize: 12,
-      } }, React.createElement('strong', null, t('agentTitle')), React.createElement('span', { role: 'status', 'aria-live': 'polite', 'data-agent-binding-stage': headerStage || undefined,
+        position: 'relative', display: workspace ? 'flex' : 'inline-flex', flexDirection: workspace ? 'column' : 'row',
+        height: workspace ? '100%' : undefined, minHeight: 0, flex: workspace ? '1 1 auto' : undefined, flexWrap: 'nowrap',
+        alignItems: workspace ? 'stretch' : 'center', gap: 6, minWidth: 0, whiteSpace: workspace ? 'normal' : 'nowrap', fontSize: 12,
+      } }, !workspace ? React.createElement('strong', null, t('agentTitle')) : null,
+      React.createElement('div', { 'data-workspace-status': workspace || undefined, style: workspace ? {
+        display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flexShrink: 0,
+      } : { display: 'contents' } }, React.createElement('span', { role: 'status', 'aria-live': 'polite', 'data-agent-binding-stage': displayStage || undefined,
         'data-agent-lifecycle-failed': statusFailed || undefined,
         'aria-label': observationError ? t('statusErrorLabel', { status: label, code: observationError }) : t('statusLabel', { status: label }),
-        style: { borderRadius: 999, padding: '3px 7px' } }, headerStage && !['ready', 'invalid', 'failed', 'retired', 'timeout', 'verify'].includes(headerStage) ? spinner : null, label),
+        style: { borderRadius: 999, padding: '3px 7px' } }, showBindingElapsed ? spinner : null, label),
       local && summaryDiagnostic ? React.createElement('small', { role: 'alert', 'data-agent-failure-summary': immediateDiagnostic ? 'mutation' : 'status',
         style: { whiteSpace: 'normal', overflowWrap: 'anywhere', maxWidth: '24rem' } },
         t(immediateDiagnostic ? 'failureImmediate' : statusFailed ? 'lifecycleFailed' : 'failureHeading'), ': ',
         summaryCode ? `${summaryCode}${summaryCause ? ` · ${summaryCause.stage}` : ''}` : t(summaryDiagnostic.invalid ? 'failureInvalid' : 'failureUnavailable')) : null,
-      currentBindingActivity() && !['ready', 'invalid'].includes(headerStage) ? React.createElement('span', { style: { display: 'inline-flex', gap: 5, alignItems: 'center' } },
-        React.createElement('small', { role: 'timer', 'aria-live': 'off', 'data-agent-binding-elapsed': true }, t('bindingElapsed', { seconds: bindingProgress?.elapsed || 0 })),
+      headerActivity && (!ready || ['failed', 'timeout', 'unknown'].includes(requestStage)) ? React.createElement('span', { style: { display: 'inline-flex', gap: 5, alignItems: 'center' } },
+        ready && requestStage && ['failed', 'timeout', 'unknown'].includes(requestStage) ? React.createElement('small', { role: 'alert',
+          'data-agent-binding-request-stage': requestStage, 'data-agent-binding-request-operation': headerActivity.operationId,
+          'data-agent-binding-request-status': headerActivity.pending ? requestStage : requestResult?.status || requestStage,
+          title: `${headerActivity.kind} · ${headerActivity.operationId} · ${headerActivity.pending ? requestStage : requestResult?.status || requestStage}` }, requestLabel) : null,
+        showBindingElapsed ? React.createElement('small', { role: 'timer', 'aria-live': 'off', 'data-agent-binding-elapsed': true }, t('bindingElapsed', { seconds: bindingProgress.elapsed })) : null,
         button(t('bindingQuery'), queryBindingActivity, !local || busy, { 'data-agent-binding-query': true })) : null,
       button(t('bind'), beginBinding, !local || busy, { 'aria-label': t('agentBindLabel'), 'data-agent-header-bind': true }),
-      observationError ? button(t('retryObservation'), () => perform('status'), !local || busy, { 'data-agent-readonly-retry': true }) : null,
-      React.createElement('button', { type: 'button', ref: panelTrigger, 'aria-label': t('agentSettings'), 'aria-expanded': panelOpen,
+      observationError ? button(t('retryObservation'), () => perform('status'), !local || busy, { 'data-agent-readonly-retry': true }) : null),
+      !workspace ? React.createElement('button', { type: 'button', ref: panelTrigger, 'aria-label': t('agentSettings'), 'aria-expanded': panelOpen,
         'data-agent-panel-trigger': true, onClick: () => {
           if (!mounted.current || scope.current !== captured || panelLive.current?.connection !== connection) return;
           if (panelOpen) closePanel(panelFrame); else choosePanel('connection');
-        }, style: { cursor: 'pointer', borderRadius: 6, padding: '6px 10px' } }, '⋯'),
-      panelOpen ? React.createElement('div', { ref: panelElement, role: 'region', 'aria-label': t('agentSettings'), 'data-agent-panel': true, style: {
-        position: 'absolute', top: 'calc(100% + 8px)', right: 0, zIndex: 1000, width: 'min(34rem, calc(100vw - 24px))',
-        maxHeight: 'calc(100vh - 140px)', overflowY: 'auto', whiteSpace: 'normal', overflowWrap: 'anywhere', boxSizing: 'border-box', padding: 14,
+        }, style: { cursor: 'pointer', borderRadius: 6, padding: '6px 10px' } }, '⋯') : null,
+      panelOpen ? renderDetails(React.createElement('div', { ref: panelElement, role: 'region', 'aria-label': t('agentSettings'), 'data-agent-panel': true, 'data-agent-panel-surface': workspace ? 'workspace' : 'popover',
+        'data-window-drag-exclude': workspace ? undefined : '', style: workspace ? {
+        position: 'relative', width: '100%', minHeight: 0, flex: '1 1 auto', display: 'flex', flexDirection: 'column', gap: 14,
+        overflowY: 'hidden', whiteSpace: 'normal', overflowWrap: 'anywhere', boxSizing: 'border-box', padding: '10px 0',
+      } : {
+        position: 'fixed', zIndex: 1000, width: 'min(34rem, calc(100vw - 24px))', fontSize: 12,
+        overflowY: 'hidden', whiteSpace: 'normal', overflowWrap: 'anywhere', boxSizing: 'border-box', padding: 14,
         border: '1px solid var(--border, #d1d5db)', borderRadius: 14, boxShadow: '0 18px 48px rgba(0, 0, 0, 0.18)',
         background: 'var(--popover, white)', color: 'var(--popover-foreground, #111827)', display: 'flex', flexDirection: 'column', gap: 14,
-      } }, React.createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 } },
+      } }, React.createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexShrink: 0 } },
         React.createElement('strong', { style: { fontSize: 14 } }, t('agentSettings')),
-        React.createElement('button', { type: 'button', 'aria-label': t('panelClose'), 'data-agent-panel-close': true, onClick: () => closePanel(panelFrame) }, '×')),
-        languageControl, React.createElement('div', { role: 'tablist', 'aria-label': t('agentSettings'), style: { display: 'flex', gap: 4, flexWrap: 'wrap' } },
+        button(t('refresh'), () => perform('status'), undefined, { 'data-agent-panel-refresh': true }),
+        React.createElement('button', { type: 'button', 'aria-label': t('panelClose'), 'data-agent-panel-close': true, onClick: () => { if (workspace) onBack?.(); else closePanel(panelFrame); } }, '×')),
+        !workspace ? React.createElement('nav', { 'data-agent-popover-workspace-links': true,
+          'aria-label': /^zh(?:-|$)/u.test(locale || 'zh-CN') ? '侧栏详细管理' : 'Sidebar management',
+          style: { display: 'flex', gap: 6, flexWrap: 'wrap', flexShrink: 0 } },
+          workspaceLink('project', t('tabProject')), workspaceLink('history', t('tabHistory')),
+          workspaceLink('connection', /^zh(?:-|$)/u.test(locale || 'zh-CN') ? '详细连接 / 拓扑' : 'Connections / topology')) : null,
+        languageControl, React.createElement('div', { role: 'tablist', 'aria-label': t('agentSettings'), style: { display: 'flex', gap: 4, flexWrap: 'wrap', flexShrink: 0 } },
           ...tabs.map(([id, title]) => React.createElement('button', { key: id, type: 'button', role: 'tab', 'aria-selected': panel.tab === id,
             'data-agent-tab': id, onClick: () => { if (currentPanel(panelFrame, null, false)) choosePanel(id); },
             style: { flex: '1 1 auto', padding: '8px 10px', borderRadius: 7, fontWeight: panel.tab === id ? 600 : 400,
               border: '1px solid var(--border, #d1d5db)', background: panel.tab === id ? 'var(--muted, #eef2f6)' : 'transparent' } }, title))),
-        React.createElement('div', { role: 'tabpanel', 'aria-label': tabs.find(([id]) => id === panel.tab)?.[1], 'data-agent-tab-panel': panel.tab },
-          panel.tab === 'connection' ? connectionPage : panel.tab === 'project' ? React.createElement(ProjectComponent, {
+        React.createElement('div', { key: `${sessionId}:${panel.epoch}`, role: 'tabpanel', 'aria-label': tabs.find(([id]) => id === panel.tab)?.[1], 'data-agent-tab-panel': panel.tab, style: { minHeight: 0, overflowY: 'auto', paddingInlineEnd: 2, flex: workspace ? '1 1 auto' : undefined } },
+          panel.tab === 'connection' ? connectionPage : panel.tab === 'diagnostics' ? diagnosticsPage : panel.tab === 'project' ? React.createElement(ProjectComponent, {
             key: `project-${sessionId}-${panel.epoch}`, connection, sessionId, locale, projectScope: captured, epoch: panel.epoch,
             isCurrent: () => currentPanel(panelFrame, 'project'), canStart: () => canBindHere() && currentPanel(panelFrame, 'project'),
             handoffOwner: businessOwner,
             canHandoff: () => panelLive.current?.owner === businessOwner && mutationReady('project') && !busy && !active.current && !panelRequest.current,
           }) : panel.tab === 'history' ? historyPage : panel.tab === 'policy' ? policyPage : helpPage),
         observationError ? React.createElement('span', { role: 'alert', 'data-agent-observation-error': true }, t('observationError', { code: observationError })) : null,
-        error ? React.createElement('span', { role: 'alert' }, t('agentError', { code: error })) : null) : null);
+        error && !(error === 'AGENT_STOP_NOT_RESUMABLE' && observedLayers && value.phase === 'off')
+          ? React.createElement('span', { role: 'alert' }, locale === 'zh-CN' && error === 'AGENT_STOP_NOT_RESUMABLE'
+            ? t('stopNotResumable') : t('agentError', { code: error })) : null)) : null);
     }
-    function Component({ connection, sessionId }) {
+    function Component({ connection, sessionId, sessionLabel, surface = 'popover', initialTab = 'connection', onOpenWorkspace, onBack }) {
       const [snapshot, setSnapshot] = React.useState(null);
       const [error, setError] = React.useState('');
       const [busy, setBusy] = React.useState(false);
@@ -3693,7 +5093,7 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         style: { padding: '4px 10px', flexShrink: 0, cursor: disabled ? 'default' : 'pointer' },
       }, label);
       // The current product always mounts Agent collaboration, including cold/failed capability checks.
-      return React.createElement(AgentComponent, { connection, sessionId, locale, languageControl,
+      return React.createElement(AgentComponent, { connection, sessionId, sessionLabel, locale, languageControl, surface, initialTab, onOpenWorkspace, onBack,
         capability: { loading: local && (busy || (snapshot === null && !error)), error, retry: retryObservation } });
       // Compatibility implementation stays internal; it is never a product fallback.
       return React.createElement('section', { 'data-plugin': 'dsh-plugin-dualtransfer', style: {
@@ -3722,13 +5122,80 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
             id ? React.createElement('small', null, t('operationId', { id })) : null,
             error ? React.createElement('span', { role: 'alert' }, t('legacyError', { code: error })) : null)));
     }
+    function createWorkspaceNavigation() {
+      let snapshot = Object.freeze({ sessionId: null, tab: 'connection', revision: 0 });
+      const listeners = new Set();
+      return {
+        getSnapshot: () => snapshot,
+        subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+        select(sessionId, tab = 'connection') {
+          if (!SESSION.test(sessionId || '') || !WORKSPACE_TABS.includes(tab)) return false;
+          snapshot = Object.freeze({ sessionId, tab, revision: snapshot.revision + 1 });
+          for (const listener of listeners) listener();
+          return true;
+        },
+        dispose() { listeners.clear(); },
+      };
+    }
+    function WorkspaceIcon({ size = 18 }) {
+      return React.createElement('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+        strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+      React.createElement('rect', { x: 2, y: 3, width: 7, height: 6, rx: 1.5 }),
+      React.createElement('rect', { x: 15, y: 15, width: 7, height: 6, rx: 1.5 }),
+      React.createElement('path', { d: 'M9 6h6a3 3 0 0 1 3 3v3m-3-3 3 3 3-3M15 18H9a3 3 0 0 1-3-3v-3m-3 3 3-3 3 3' }));
+    }
+    function WorkspacePage({ connection, navigation, onBack, useSessions }) {
+      const catalog = useSessions(snapshot => snapshot);
+      const selection = React.useSyncExternalStore(navigation.subscribe, navigation.getSnapshot, navigation.getSnapshot);
+      const ids = Array.isArray(catalog?.ids) ? catalog.ids.filter(id => SESSION.test(id || '')) : [];
+      const sessionId = ids.includes(selection.sessionId) ? selection.sessionId
+        : ids.find(id => (catalog.byId?.[id]?.retainedBy?.mainView || 0) > 0) || ids[0] || null;
+      const locale = restoreLocale(), language = locale === 'system' ? systemLocale() : locale;
+      const ZH = language.startsWith('zh');
+      const title = id => typeof catalog.byId?.[id]?.title === 'string' && catalog.byId[id].title.trim()
+        ? catalog.byId[id].title : id;
+      return React.createElement('main', { 'data-dualtransfer-workspace': true,
+        style: { padding: 'clamp(12px, 3vw, 28px)', height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', boxSizing: 'border-box', background: 'var(--background)', color: 'var(--foreground)' } },
+      React.createElement('div', { style: { width: 'min(100%, 78rem)', margin: '0 auto', display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0, gap: 12 } },
+        React.createElement('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, flexShrink: 0 } },
+          React.createElement('strong', { style: { fontSize: 18 } }, 'DualTransfer'),
+          React.createElement('label', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 } },
+            ZH ? '本机对话' : 'Local Session',
+            React.createElement('select', { value: sessionId || '', disabled: !ids.length, 'data-dualtransfer-workspace-session': true,
+              onChange: event => { if (ids.includes(event.target.value)) navigation.select(event.target.value, selection.tab); } },
+            ids.length ? ids.map(id => React.createElement('option', { key: id, value: id }, title(id)))
+              : React.createElement('option', { value: '' }, ZH ? '请先打开已有对话' : 'Open an existing Session first'))),
+          React.createElement('button', { type: 'button', onClick: onBack, 'data-dualtransfer-workspace-back': true }, ZH ? '返回对话' : 'Back to conversation')),
+        sessionId ? React.createElement(Component, { key: `${sessionId}:${selection.revision}`, connection, sessionId,
+          sessionLabel: title(sessionId), surface: 'workspace', initialTab: selection.tab, onBack })
+          : React.createElement('p', null, ZH ? '此页面只展示已有对话，不会自动绑定、派发任务或创建会话。' : 'This page shows existing Sessions without binding, dispatching tasks, or creating Sessions.')));
+    }
     return {
-      inject: ['slots', 'connection'],
+      inject: ['slots', 'connection', 'layout'],
       apply(ctx) {
+        const navigation = createWorkspaceNavigation();
+        const openWorkspace = (sessionId, tab) => {
+          if (navigation.select(sessionId, tab)) ctx.layout.selectPanel(WORKSPACE_PANEL_ID);
+        };
+        ctx.effect(() => () => navigation.dispose());
+        ctx.slots.inject('main', () => ctx.slots.register({
+          name: 'main', key: WORKSPACE_PANEL_ID,
+          inject: () => ({ connection: ctx.connection, navigation, onBack: () => ctx.layout.selectPanel(null) }),
+        }, WorkspacePage));
+        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+          name: 'sidebar.panellist', id: WORKSPACE_PANEL_ID, order: 10, label: 'DualTransfer',
+        }, WorkspaceIcon));
+        function HeaderComponent(props) {
+          const sessionLabel = props.useSessions(catalog => {
+            const title = catalog.byId?.[props.sessionId]?.title;
+            return typeof title === 'string' && title.trim() ? title : props.sessionId;
+          });
+          return React.createElement(Component, { ...props, sessionLabel, onOpenWorkspace: openWorkspace });
+        }
         return ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
           name: 'conversation.session.header.actions', id: 'dsh-plugin-dualtransfer', order: 100,
           inject: () => ({ connection: ctx.connection }),
-        }, Component));
+        }, HeaderComponent));
       },
     };
   },

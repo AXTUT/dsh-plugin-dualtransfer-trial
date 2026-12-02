@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, sign, verify } from 'node:crypto';
 import { atomicPrivate, exclusiveFile, failure, readPrivate, safeDirectory, syncDir } from './private-fs.mjs';
-import { assertRuntimeCapability, beginRuntimeBarrier, failRuntimeBarrier, createFailureLatch, brandAgentFailure } from './agent-failure.mjs';
+import { assertRuntimeCapability, beginRuntimeBarrierAsync as beginRuntimeBarrier, failRuntimeBarrierAsync as failRuntimeBarrier, createFailureLatch, brandAgentFailure } from './agent-failure.mjs';
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$(?![\s\S])/;
 const KEY = /^[a-f0-9]{64}$(?![\s\S])/;
@@ -66,13 +66,23 @@ function validate(value) {
   return value;
 }
 
+/** Display-only persisted pairing. This does not open an identity or grant transport authority. */
+export function readAgentPeerPairingSummary({ directory } = {}) {
+  assert(typeof directory === 'string' && path.isAbsolute(directory) && path.resolve(directory) !== path.parse(directory).root, 'AGENT_IDENTITY_OPTIONS_INVALID');
+  const stored = readPrivate(path.join(directory, 'peer-identity.json'));
+  if (stored === null) return Object.freeze({ pairingKnown: true, paired: false, deviceId: null, peerDeviceId: null, pairingId: null });
+  const state = validate(stored);
+  return Object.freeze({ pairingKnown: true, paired: state.trust !== null, deviceId: state.deviceId,
+    peerDeviceId: state.trust?.peerDeviceId ?? null, pairingId: state.trust?.pairingId ?? null });
+}
+
 /** Private capability for the transport implementation, never expose this object to RPC/tools. */
 export function createAgentPeerIdentity({ directory, now = Date.now, runtime } = {}) {
   assert(typeof directory === 'string' && path.isAbsolute(directory) && path.resolve(directory) !== path.parse(directory).root && typeof now === 'function', 'AGENT_IDENTITY_OPTIONS_INVALID');
   assertRuntimeCapability(runtime);
   const file = path.join(directory, 'peer-identity.json'), lock = path.join(directory, 'peer-identity.owner.lock');
   const failures = createFailureLatch();
-  let value = null, release = null, closed = false, fault = null, expected = null, closing = null;
+  let value = null, release = null, closed = false, fault = null, expected = null, opening = null, closing = null;
   let rootStat = null, ownerStat = null, fileStat = null;
   const fields = ['dev', 'ino', 'mode', 'nlink', 'uid', 'gid', 'size', 'mtimeNs', 'ctimeNs'];
   const sameStat = (a, b) => a && b && fields.every(key => a[key] === b[key]);
@@ -111,46 +121,51 @@ export function createAgentPeerIdentity({ directory, now = Date.now, runtime } =
     async open() {
       assert(!closed, 'AGENT_IDENTITY_CLOSED');
       if (value) { active(); return api.snapshot(); }
-      try {
-        safeDirectory(directory, { create: true });
-        assert(fs.readdirSync(directory).every(name => name === path.basename(file) || name === path.basename(lock)), 'AGENT_IDENTITY_DIRECTORY_CONFLICT');
-        rootStat = fs.lstatSync(directory, { bigint: true }); assert(privateStat(rootStat, true), 'AGENT_IDENTITY_CHANGED');
-        const owner = { schema: 1, pid: process.pid, nonce: randomUUID() };
-        release = runtime === undefined ? exclusiveFile(lock, owner) : runtime.acquire(lock, owner);
-        ownerStat = fs.lstatSync(lock, { bigint: true }); anchors();
-        let loaded = readPrivate(file);
-        if (loaded === null) {
-          const keys = generateKeyPairSync('ed25519');
-          loaded = { schema: 2, deviceId: randomUUID(), publicKey: keys.publicKey.export({ format: 'der', type: 'spki' }).toString('base64'),
-            privateKey: keys.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'), invitation: null, pending: null, trust: null, listener: null };
-          atomicPrivate(file, loaded);
+      if (!opening) opening = Promise.resolve().then(async () => {
+        assert(!closed, 'AGENT_IDENTITY_CLOSED');
+        try {
+          safeDirectory(directory, { create: true });
+          assert(fs.readdirSync(directory).every(name => name === path.basename(file) || name === path.basename(lock)), 'AGENT_IDENTITY_DIRECTORY_CONFLICT');
+          rootStat = fs.lstatSync(directory, { bigint: true }); assert(privateStat(rootStat, true), 'AGENT_IDENTITY_CHANGED');
+          const owner = { schema: 1, pid: process.pid, nonce: randomUUID() };
+          release = await (runtime === undefined ? exclusiveFile(lock, owner) : runtime.acquire(lock, owner));
+          ownerStat = fs.lstatSync(lock, { bigint: true }); anchors();
+          let loaded = readPrivate(file);
+          if (loaded === null) {
+            const keys = generateKeyPairSync('ed25519');
+            loaded = { schema: 2, deviceId: randomUUID(), publicKey: keys.publicKey.export({ format: 'der', type: 'spki' }).toString('base64'),
+              privateKey: keys.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'), invitation: null, pending: null, trust: null, listener: null };
+            atomicPrivate(file, loaded);
+          }
+          fileStat = fs.lstatSync(file, { bigint: true }); assert(privateStat(fileStat), 'AGENT_IDENTITY_CHANGED');
+          value = validate(loaded); expected = JSON.stringify(value); checked(); return api.snapshot();
+        } catch (error) {
+          const rootCause = failures.capture(error, { stage: 'identity-open', origin: 'identity', lifecycle: 'start' });
+          fault = /^AGENT_|^PRIVATE_|^PRODUCT_OWNER_/.test(error.code ?? '') ? error.code : 'AGENT_IDENTITY_IO';
+          throw brandAgentFailure(failure(fault), { rootCause });
         }
-        fileStat = fs.lstatSync(file, { bigint: true }); assert(privateStat(fileStat), 'AGENT_IDENTITY_CHANGED');
-        value = validate(loaded); expected = JSON.stringify(value); checked(); return api.snapshot();
-      } catch (error) {
-        const rootCause = failures.capture(error, { stage: 'identity-open', origin: 'identity', lifecycle: 'start' });
-        fault = /^AGENT_|^PRIVATE_|^PRODUCT_OWNER_/.test(error.code ?? '') ? error.code : 'AGENT_IDENTITY_IO';
-        throw brandAgentFailure(failure(fault), { rootCause });
-      }
+      });
+      return opening;
     },
     close() {
       if (closing) return closing;
-      let barrier;
-      try { barrier = beginRuntimeBarrier(runtime, 'identity-close'); }
-      catch (error) {
-        const rootCause = failures.capture(error, { stage: 'identity-close', origin: 'identity', lifecycle: 'stop' });
-        failRuntimeBarrier(runtime, barrier, error, 'identity-close');
-        closing = Promise.reject(brandAgentFailure(error, { rootCause })); closing.catch(() => {}); return closing;
-      }
-      closed = true;
-      closing = (async () => {
-        if (fault) throw failure(fault);
-        if (value) { try { checked(); syncDir(directory); } catch (error) { fault = error.code === 'AGENT_IDENTITY_CHANGED' ? error.code : 'AGENT_IDENTITY_IO'; throw failure(fault); } }
-        if (release) { release(); release = null; }
-        barrier?.complete();
-      })().catch(error => {
-        const rootCause = failures.capture(error, { stage: 'identity-close', origin: 'identity', lifecycle: 'stop' });
-        failRuntimeBarrier(runtime, barrier, error, 'identity-close'); throw brandAgentFailure(error, { rootCause });
+      closing = Promise.resolve().then(async () => {
+        let barrier;
+        try {
+          barrier = await beginRuntimeBarrier(runtime, 'identity-close');
+          closed = true;
+          if (opening) {
+            try { await opening; }
+            catch (error) { if (error.code !== 'AGENT_IDENTITY_CLOSED' || release || value) throw error; }
+          }
+          if (fault) throw failure(fault);
+          if (value) { try { checked(); syncDir(directory); } catch (error) { fault = error.code === 'AGENT_IDENTITY_CHANGED' ? error.code : 'AGENT_IDENTITY_IO'; throw failure(fault); } }
+          if (release) { await release(); release = null; }
+          await barrier?.complete();
+        } catch (error) {
+          const rootCause = failures.capture(error, { stage: 'identity-close', origin: 'identity', lifecycle: 'stop' });
+          await failRuntimeBarrier(runtime, barrier, error, 'identity-close'); throw brandAgentFailure(error, { rootCause });
+        }
       });
       return closing;
     },
@@ -204,8 +219,18 @@ export function createAgentPeerIdentity({ directory, now = Date.now, runtime } =
     },
     approveLocal(id) { const current = pending(id); commit({ ...value, pending: { ...current, localApproved: true } }); },
     approveRemote(id) { const current = pending(id); commit({ ...value, pending: { ...current, remoteApproved: true } }); },
-    commitPairing(id) {
-      const current = pending(id); assert(current.localApproved && current.remoteApproved, 'AGENT_PAIRING_APPROVAL_REQUIRED');
+    commitPairing(id, nearby) {
+      active();
+      let current;
+      if (nearby === undefined) current = pending(id);
+      else {
+        // A nearby request stays in its live TLS channel until both people
+        // approve. No unapproved request is written or resurrected on restart.
+        assert(!value.trust && !value.pending, 'AGENT_PAIR_ALREADY_PRESENT');
+        current = pair(nearby, true);
+        assert(current.pairingId === id && current.expiresAt > timestamp(), 'AGENT_PAIRING_EXPIRED');
+      }
+      assert(current.localApproved && current.remoteApproved, 'AGENT_PAIRING_APPROVAL_REQUIRED');
       const { expiresAt, localApproved, remoteApproved, ...trust } = current;
       commit({ ...value, pending: null, trust }); return api.snapshot();
     },

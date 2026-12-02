@@ -1,7 +1,8 @@
 {
   "name": "dsh-plugin-dualtransfer",
-  "version": "0.2.0-candidate.6.9.reboot.3.project.3",
-  "description": "DualTransfer evaluation build with Git project collaboration: parallel branches, shared-baseline integration and commit-scoped Agent handoff. Not open source (UNLICENSED evaluation build, not for production); requires Node.js 24+ and Git 2.38+.",
+  "version": "0.2.5",
+  "private": false,
+  "description": "DualTransfer for macOS and Windows: route messages between registered sessions, manage paired connections, and coordinate Git projects. Includes interrupted shutdown recovery. UNLICENSED evaluation; Node.js 24+, Git 2.38+ for project operations.",
   "license": "UNLICENSED",
   "type": "module",
   "main": "lib/pnpm-hotfix-entry-3.mjs",
@@ -113,6 +114,9 @@
     "lib/agent-owner-directory-worker.mjs",
     "lib/agent-owner-file-op.mjs",
     "lib/agent-owner-journal.mjs",
+    "lib/agent-binding-format.mjs",
+    "lib/agent-existing-binding-format.mjs",
+    "lib/agent-owner-history-format.mjs",
     "lib/agent-owner-platform.mjs",
     "lib/agent-owner-root.mjs",
     "lib/agent-peer-identity.mjs",
@@ -120,12 +124,19 @@
     "lib/agent-plugin.mjs",
     "lib/agent-receipt.mjs",
     "lib/agent-reply-policy.mjs",
+    "lib/agent-runtime-async.mjs",
     "lib/agent-runtime-ownership.mjs",
+    "lib/agent-runtime-worker.mjs",
+    "lib/agent-session-host.mjs",
+    "lib/agent-session-router.mjs",
+    "lib/agent-session-rpc.mjs",
     "lib/agent-task-service.mjs",
     "lib/client.js",
     "lib/config-mutation.mjs",
     "lib/config.mjs",
+    "lib/feedback-preview.mjs",
     "lib/index.js",
+    "lib/lan-discovery.mjs",
     "lib/native/NATIVE-CONSOLE-BUILD-PROVENANCE.json",
     "lib/native/owner-process-darwin-universal",
     "lib/native/owner-windows.exe",
@@ -194,8 +205,8 @@
     "evaluation"
   ],
   "publishConfig": {
-    "access": "public",
     "registry": "https://registry.npmjs.org/",
+    "access": "public",
     "tag": "latest"
   }
 }

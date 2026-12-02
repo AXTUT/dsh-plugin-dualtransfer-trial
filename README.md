@@ -1,42 +1,27 @@
 # DualTransfer：跨电脑 Agent 与 Git 项目协作
 
-DualTransfer 是 DeepSeek Harness 的第三方实验插件。它让两台已配对、已绑定的电脑交换 Agent 消息、任务、进度和结果，并把项目的精确 Git commit 附在任务交接里。
+DualTransfer 是 DeepSeek Harness 的第三方插件。两台电脑配对、绑定后，可以交换会话消息、任务、进度和结果，也可以把项目的精确 Git commit 随任务交给另一端。macOS 和 Windows x64 使用同一个安装包。
 
-**当前版本：`0.2.0-candidate.6.9.reboot.3.project.3`。**
+## 0.2.5 有什么变化
 
-Not open source (UNLICENSED evaluation build, not for production); requires Node.js 24+, tested only on macOS arm64 and Windows 11 x64 build 22621+.
+- 两台电脑在同一局域网时，双方主动查找后可以直接申请配对；核对相同的对照码，由两端分别批准。手动邀请仍然可用。
+- 解除设备配对后重新配对，两端各自明确确认绑定，仍有效的会话能恢复接收。另一端未就绪时会等待；旧任务不会在新配对中自动重派。
+- 同一连接在后台刷新时，正在填写的设备地址、邀请和会话设置不会被清空。关闭协作只需点一次，界面会等原请求完成；一类已记录的关停中断可以在确认旧进程和原记录后继续收尾。
 
-非开源（UNLICENSED 评估试用版，勿用于生产）；需要 Node.js 24+，仅在 macOS arm64 与 Windows 11 x64 build 22621+ 上测试。
+原有多会话关联和各目标的投递结果仍可用。Git 项目可以保留各自的分支，也可以先预览差异和冲突再汇入共同分支。发送任务或 Git 交接不会增加另一端权限，处理任务仍会消耗模型用量。
 
-## 这版新增什么
+## 安装
 
-- **分支并行**：两端在各自受管理的 worktree / 分支工作，保留两个版本，不自动覆盖对方工作区。
-- **共同基线**：先获取对端提交、预览差异和冲突，再按显式操作汇入共同分支。存在冲突时停下来处理，不静默选择一方。
-- **带版本的任务交接**：交接卡包含项目标识、模式、分支和精确 commit；接收端仍需自己的本机项目映射和既有授权。
-- **本机 Git 路径**：设置中的 `projectGitExecutable` 可指定现有 Git 的本机绝对路径；留空时按 PATH 查找。不安装 Git、不修改 PATH，路径也不随任务发给另一端。
+在 DSH 的「插件」中安装或更新 `dsh-plugin-dualtransfer`；也可指定 `dsh-plugin-dualtransfer@0.2.5`，或选用 [GitHub Release](https://github.com/AXTUT/dsh-plugin-dualtransfer-trial/releases/tag/v0.2.5) 的同版 TGZ。正常升级无需删除已有配对。
 
-## 下载与安装
+- [npm 0.2.5](https://www.npmjs.com/package/dsh-plugin-dualtransfer/v/0.2.5) · [安装与版本索引](market/README.md) · [Git 项目用法](packages/dualtransfer/docs/PROJECT-COLLABORATION.md)
+- Node.js 24+；DSH `0.2.1-rc.2 || >=0.2.2-rc.1 <0.2.3-0`。仅 Git 项目协作另需 Git 2.38+。
+- Windows x64 原有要求：build 22621+、`.NET Framework 4.8`、`C:\Windows` 及符合原权限要求的本地 NTFS。没有新增 Linux、Windows ARM64 或 Intel Mac 的实机支持声明。
 
-- [最新项目协作版 Release](https://github.com/AXTUT/dsh-plugin-dualtransfer-trial/releases/tag/project.3)
-- [安装说明与市场索引](market/README.md)
-- [当前包的项目协作说明](packages/dualtransfer/docs/PROJECT-COLLABORATION.md)
-- [本版验证结果和边界](TEST-RESULTS-PROJECT3.md)
-- [问题与反馈](https://github.com/AXTUT/dsh-plugin-dualtransfer-trial/issues)
+## 试用与验证
 
-npm 的既有频道为 [`dsh-plugin-dualtransfer`](https://www.npmjs.com/package/dsh-plugin-dualtransfer)。本版 npm 发布状态以 [安装说明](market/README.md) 和 registry 的实际版本为准；GitHub 发布不代表 npm 已同步。
+0.2.5 是无预发布后缀的正式发行，许可仍为 **UNLICENSED 免费评估试用**，非开源、非生产用途。这里的 [运行包目录](packages/dualtransfer) 对应 Release 的预构建安装附件，不是完整私有开发工程。详见[评估条款](TRIAL-TERMS.md)。
 
-## 已验证与未验证
+Windows 实机测试由发布委托人完成；独立归档验证另用真实回环 TLS 覆盖重新配对后的会话绑定，Native 所有权为夹具。这两项都不代替实体双机和完整模型任务验收。发布包与交接的 0.2.5 原归档逐字节相同，大小与哈希见 Release 附件。
 
-本版候选在 macOS arm64、Windows 11 x64 上分别完成 **60/60 定向检查**，Windows 原始证据已取回并独立核验。检查使用真实本地 bare remote、clone、worktree，涵盖 Git 核心、桥接、UI、owner 交接、配置隔离和指定 Git 路径。
-
-这不是完整 Host / 模型端到端验收，也不是两台物理电脑同时写同一个远程仓库的实测结果。公开包为 npm 发布移除了 `private:true` 并增加 `publishConfig`；其余 **131 个文件与受测候选逐字节相同**。没有用发布动作代替功能验收，旧候选和失败原件均保留。
-
-DSH 声明范围是 `0.2.1-rc.2 || >=0.2.2-rc.1 <0.2.3-0`。此前对真实 0.2.2-rc.1 SDK 做过限定的版本门控、source-contract 和入口形状检查，未完成该宿主版本的完整安装、挂载及双机模型运行验收；六个 peer 依赖版本保持不变。
-
-## 接续与许可
-
-接收消息进入后续 Agent 回合，需要配对、绑定、已配置的收件动作以及接收端本机既有权限。远端消息不增加权限，也不自动恢复 Goal。空闲监听没有让模型反复轮询，但有本地计时器；真正处理任务仍消耗模型 Token。无人值守通知的可靠性尚未完成端到端验证。
-
-当前实验评估版免费试用，插件本身不收费。这不等于开源、永久免费或商用授权；完整开发源码仍留在私库。公开包含运行所需的 JS、资源和原生辅助程序，具体约束见 [评估条款](TRIAL-TERMS.md)。请勿上传凭证、私有会话或敏感项目内容。
-
-旧版结果保留在 [原验证记录](TEST-RESULTS.md) 和 [reboot.3 Windows 记录](TEST-RESULTS-REBOOT3-WINDOWS.md)，它们不替代本版或新版宿主验收。
+如果连不上，请在[反馈](https://github.com/AXTUT/dsh-plugin-dualtransfer-trial/issues)里附上两端实际加载的版本和失败阶段，不要发邀请、凭据或私有会话。旧版验证见 [项目协作记录](TEST-RESULTS-PROJECT3.md)、[Windows 记录](TEST-RESULTS-REBOOT3-WINDOWS.md)和[早期验证](TEST-RESULTS.md)，各自只适用于它们的版本。

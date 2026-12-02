@@ -8,7 +8,7 @@ import { createAgentTaskService, decodeAgentTaskEvent, getAgentTaskServiceErrorC
 import { safeDirectory, exclusiveFile, syncDir } from './private-fs.mjs';
 import { createAgentReplyPolicy } from './agent-reply-policy.mjs';
 import { createAgentHistoryView } from './agent-history-view.mjs';
-import { assertRuntimeCapability, beginRuntimeBarrier, failRuntimeBarrier, createFailureLatch, brandAgentFailure, getAgentFailureDetails } from './agent-failure.mjs';
+import { assertRuntimeCapability, beginRuntimeBarrierAsync as beginRuntimeBarrier, failRuntimeBarrierAsync as failRuntimeBarrier, createFailureLatch, brandAgentFailure, getAgentFailureDetails } from './agent-failure.mjs';
 
 const SCOPE_KEYS = ['pairingId', 'generation', 'localDeviceId', 'peerDeviceId', 'localTargetToken', 'peerTargetToken'];
 const CONTEXT_KEYS = ['scope', 'localReady', 'peerReady', 'authorityVersion'];
@@ -103,8 +103,8 @@ export function createAgentNodeProvider({ directory, getContext, transport, now 
     sessionId: null, trustScope: null, pending: Object.freeze([]), pendingCount: 0, legacyPending: Object.freeze([]), legacyPendingCount: 0 });
   let phase = 'idle', retired = false, fault = null, rootStat = null, releaseOwner = null, releaseClient = null;
   let service = null, server = null, port = null, token = null, transportStarted = false;
-  let starting = null, stopping = null, draining = null, serviceClosing = null;
-  const pending = new Set(), sockets = new Set();
+  let starting = null, stopping = null, draining = null, serviceClosing = null, pendingFailure = null;
+  const pending = new Set(), httpCalls = new Set(), sockets = new Set();
   function snapshot() {
     const source = store.snapshot();
     return Object.freeze({ phase, listening: Boolean(server?.listening), port: server?.listening ? port : null,
@@ -122,7 +122,7 @@ export function createAgentNodeProvider({ directory, getContext, transport, now 
     insist(!rootStat || current.dev === rootStat.dev && current.ino === rootStat.ino, 'AGENT_PROVIDER_DIRECTORY_CHANGED');
     return current;
   }
-  function prepareRoot() {
+  async function prepareRoot() {
     insist(safeDirectory(path.dirname(directory)), 'AGENT_PROVIDER_DIRECTORY_UNSAFE');
     try { fs.lstatSync(directory); }
     catch (error) { if (error.code !== 'ENOENT') throw error; fs.mkdirSync(directory, { mode: 0o700 }); syncDir(path.dirname(directory)); }
@@ -131,9 +131,10 @@ export function createAgentNodeProvider({ directory, getContext, transport, now 
     insist(entries.every(name => ['messages', 'reply-policy.json', 'history-view.json', 'client.json', 'agent-node-provider.owner.lock'].includes(name)), 'AGENT_PROVIDER_DIRECTORY_LAYOUT');
     // An existing credential is an exception only for this run's fully checked
     // journal member. Existence, plausible JSON or a dead PID are not authority.
-    insist(!entries.includes('client.json') || runtime !== undefined && runtime.canAcquire(clientPath) === true, 'AGENT_PROVIDER_CLIENT_EXISTS');
+    insist(!entries.includes('client.json') || runtime !== undefined && await runtime.canAcquire(clientPath) === true, 'AGENT_PROVIDER_CLIENT_EXISTS');
+    verifyRoot();
     const owner = { protocol: 'dualtransfer.agent-node/1', owner: randomUUID(), pid: process.pid };
-    releaseOwner = runtime === undefined ? exclusiveFile(ownerPath, owner) : runtime.acquire(ownerPath, owner);
+    releaseOwner = await (runtime === undefined ? exclusiveFile(ownerPath, owner) : runtime.acquire(ownerPath, owner));
     verifyRoot();
   }
   function context() {
@@ -154,7 +155,8 @@ export function createAgentNodeProvider({ directory, getContext, transport, now 
   }
   function accepted(work) {
     try {
-      admit(); const result = Promise.resolve(work()).catch(error => { throw protectedError(error); }); pending.add(result);
+      admit(); const result = Promise.resolve(work()).catch(error => { throw protectedError(error); });
+      pending.add(result);
       result.then(() => pending.delete(result), () => pending.delete(result)); return result;
     } catch (error) { return Promise.reject(protectedError(error)); }
   }
@@ -303,18 +305,34 @@ export function createAgentNodeProvider({ directory, getContext, transport, now 
       response(res, status, { ok: false, error: { code: ownCode ?? 'AGENT_PROVIDER_OPERATION_FAILED' } });
     } finally { req.resume(); }
   }
-  function closeHTTP() {
-    if (!server) return Promise.resolve();
-    const currentServer = server;
-    const done = new Promise((resolve, reject) => currentServer.close(error => error && error.code !== 'ERR_SERVER_NOT_RUNNING' ? reject(error) : resolve()));
-    currentServer.closeAllConnections(); for (const socket of sockets) socket.destroy(); return done;
+  function handleHTTP(req, res) {
+    const work = handle(req, res); httpCalls.add(work);
+    work.then(() => httpCalls.delete(work), error => {
+      pendingFailure ??= { error };
+      failures.capture(error, { stage: 'provider-drain', origin: 'provider', lifecycle: 'stop' });
+      httpCalls.delete(work);
+    });
+  }
+  async function closeHTTP() {
+    let first = null;
+    if (server) {
+      const currentServer = server;
+      const done = new Promise((resolve, reject) => currentServer.close(error => error && error.code !== 'ERR_SERVER_NOT_RUNNING' ? reject(error) : resolve()));
+      try { currentServer.closeAllConnections(); for (const socket of sockets) socket.destroy(); }
+      catch (error) { first = { error }; }
+      const [result] = await Promise.allSettled([done]);
+      if (result.status === 'rejected') first ??= { error: result.reason };
+    }
+    // A socket-close ACK is not the completion of its asynchronous body/handler.
+    do { await Promise.allSettled([...httpCalls]); } while (httpCalls.size > 0);
+    if (first) throw first.error;
   }
   function start() {
     if (retired) return Promise.reject(failure('AGENT_PROVIDER_RETIRED'));
     if (starting) return starting;
     phase = 'starting';
     starting = (async () => {
-      prepareRoot(); insist(!retired, 'AGENT_PROVIDER_RETIRED');
+      await prepareRoot(); insist(!retired, 'AGENT_PROVIDER_RETIRED');
       await store.open(); verifyRoot(); insist(!retired, 'AGENT_PROVIDER_RETIRED');
       await replyPolicy.open(); verifyRoot(); insist(!retired, 'AGENT_PROVIDER_RETIRED');
       await historyView.open(); verifyRoot(); insist(!retired, 'AGENT_PROVIDER_RETIRED');
@@ -323,11 +341,11 @@ export function createAgentNodeProvider({ directory, getContext, transport, now 
       transportStarted = true; await transport.start(Object.freeze({ onMessage, onAck }));
       verifyRoot(); insist(!retired, 'AGENT_PROVIDER_RETIRED');
       token = randomBytes(32).toString('hex');
-      server = http.createServer({ maxHeaderSize: 8192, requireHostHeader: true }, (req, res) => { void handle(req, res); });
+      server = http.createServer({ maxHeaderSize: 8192, requireHostHeader: true }, handleHTTP);
       // Do not silently truncate rawHeaders: an Origin after the cap must be rejected.
       server.maxHeadersCount = 0; server.requestTimeout = 3000; server.headersTimeout = 3000;
-      server.on('checkContinue', (req, res) => { void handle(req, res); });
-      server.on('checkExpectation', (req, res) => { void handle(req, res); });
+      server.on('checkContinue', handleHTTP);
+      server.on('checkExpectation', handleHTTP);
       server.keepAliveTimeout = 1; server.maxRequestsPerSocket = 1;
       server.on('connection', socket => { sockets.add(socket); socket.on('error', () => {}); socket.once('close', () => sockets.delete(socket)); });
       server.on('clientError', (_error, socket) => { if (!socket.destroyed) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); });
@@ -338,7 +356,8 @@ export function createAgentNodeProvider({ directory, getContext, transport, now 
       server.on('error', () => { fault ??= 'AGENT_PROVIDER_HTTP_FAILED'; retired = true; phase = 'failed'; });
       port = server.address().port; verifyRoot(); insist(!retired, 'AGENT_PROVIDER_RETIRED');
       const client = { url: `http://127.0.0.1:${port}`, token };
-      releaseClient = runtime === undefined ? exclusiveFile(clientPath, client) : runtime.acquire(clientPath, client);
+      releaseClient = await (runtime === undefined ? exclusiveFile(clientPath, client) : runtime.acquire(clientPath, client));
+      verifyRoot(); insist(!retired, 'AGENT_PROVIDER_RETIRED');
       phase = 'running'; return snapshot();
     })().catch(async error => {
       const rootCause = failures.capture(error, { stage: 'provider-start', origin: 'provider', lifecycle: 'start' });
@@ -346,49 +365,79 @@ export function createAgentNodeProvider({ directory, getContext, transport, now 
         fault ??= getAgentNodeProviderErrorCode(error) ?? 'AGENT_PROVIDER_START_FAILED';
         let barrier;
         try {
-          barrier = beginRuntimeBarrier(runtime, 'startup-cleanup');
+          barrier = await beginRuntimeBarrier(runtime, 'startup-cleanup');
           retired = true; phase = 'failed';
-          const joins = [closeHTTP()];
-          if (transportStarted) joins.push(transport.stop());
-          const outcomes = await Promise.allSettled(joins);
-          if (outcomes.some(item => item.status === 'rejected')) throw failure('AGENT_PROVIDER_DRAIN_FAILED');
-          barrier?.complete();
-        } catch (cleanup) { failRuntimeBarrier(runtime, barrier, cleanup, 'startup-cleanup');
+          const joins = [() => closeHTTP(), () => join(), () => store.drain()];
+          if (service) joins.push(() => service.close());
+          if (rootStat) joins.push(() => replyPolicy.drain(), () => historyView.drain());
+          if (transportStarted) joins.push(() => transport.stop());
+          await joinResources(joins, 'startup-cleanup');
+          await barrier?.complete();
+        } catch (cleanup) { await failRuntimeBarrier(runtime, barrier, cleanup, 'startup-cleanup');
           throw brandAgentFailure(failure('AGENT_PROVIDER_DRAIN_FAILED'), { rootCause }); }
-        try { runtime?.fail(rootCause?.code ?? 'AGENT_PROVIDER_START_FAILED', 'provider-start'); } catch {}
+        try { await runtime?.fail(rootCause?.code ?? 'AGENT_PROVIDER_START_FAILED', 'provider-start'); } catch {}
       }
       throw brandAgentFailure(failure(fault ?? 'AGENT_PROVIDER_RETIRED'), { rootCause });
     });
     return starting;
   }
-  async function join() { let batch; do { batch = [...pending]; await Promise.allSettled(batch); } while (pending.size > 0); }
+  async function join() {
+    do { await Promise.allSettled([...pending]); } while (pending.size > 0);
+    if (pendingFailure) throw pendingFailure.error;
+  }
+  async function joinResources(works, stage) {
+    let first = null;
+    // Start every independent join, including synchronous seams, and retain the
+    // first rejection only after all the actual resources have settled.
+    await Promise.allSettled(works.map(work => Promise.resolve().then(work).catch(error => {
+      first ??= { error };
+      failures.capture(error, { stage, origin: 'provider', lifecycle: 'stop' });
+      throw error;
+    })));
+    if (first) throw first.error;
+  }
   async function drainWork() {
-    if (starting) { try { await starting; } catch (error) { if (fault || !stopping) throw error; } }
-    if (phase === 'idle' || phase === 'stopped') return snapshot();
-    await join();
-    if (service) await service.drain();
-    if (rootStat) { await replyPolicy.drain(); await historyView.drain(); }
-    if (transportStarted) insist(await transport.flush() !== false, 'AGENT_PROVIDER_DRAIN_FAILED');
-    await join(); verifyRoot(); await store.flush(); await store.drain();
+    let first = null;
+    const settle = async work => {
+      try { return await work(); }
+      catch (error) {
+        first ??= { error };
+        failures.capture(error, { stage: 'provider-drain', origin: 'provider', lifecycle: 'stop' });
+      }
+    };
+    if (starting) await settle(async () => { try { await starting; } catch (error) { if (fault || !stopping) throw error; } });
+    if (phase !== 'idle' && phase !== 'stopped') {
+      await settle(() => join());
+      const joins = [];
+      if (service) joins.push(() => service.drain());
+      if (rootStat) joins.push(() => replyPolicy.drain(), () => historyView.drain());
+      if (transportStarted) joins.push(async () => insist(await transport.flush() !== false, 'AGENT_PROVIDER_DRAIN_FAILED'));
+      await settle(() => joinResources(joins, 'provider-drain'));
+      await settle(() => join());
+      if (rootStat) await settle(() => verifyRoot());
+      // A start retired while acquire was pending may never have opened the
+      // store. Join that state without inventing a failed flush or releasing it.
+      if (store.snapshot().phase === 'open') await settle(() => store.flush());
+      await settle(() => store.drain());
+    }
+    if (first) throw first.error;
     insist(!fault && !store.snapshot().errorCode, 'AGENT_PROVIDER_DRAIN_FAILED'); return snapshot();
   }
   // All data drainage, including shutdown, shares this independent barrier.
   // Keep a rejected barrier: retrying a failed flush must not release its owners.
   function ensureDrain() {
     if (!draining) {
-      let barrier;
-      try { barrier = beginRuntimeBarrier(runtime, 'provider-drain'); }
-      catch (error) {
-        const rootCause = failures.capture(error, { stage: 'provider-drain', origin: 'provider', lifecycle: 'stop' });
-        failRuntimeBarrier(runtime, barrier, error, 'provider-drain');
-        draining = Promise.reject(brandAgentFailure(failure('AGENT_PROVIDER_DRAIN_FAILED'), { rootCause }));
-        draining.catch(() => {}); return draining;
-      }
-      const work = drainWork().then(value => { barrier?.complete(); return value; }).catch(error => {
-        const rootCause = failures.capture(error, { stage: 'provider-drain', origin: 'provider', lifecycle: 'stop' });
-        failRuntimeBarrier(runtime, barrier, error, 'provider-drain');
-        fault ??= 'AGENT_PROVIDER_DRAIN_FAILED'; retired = true; phase = 'failed';
-        throw brandAgentFailure(failure('AGENT_PROVIDER_DRAIN_FAILED'), { rootCause });
+      const work = Promise.resolve().then(async () => {
+        let barrier, began = false;
+        try {
+          barrier = await beginRuntimeBarrier(runtime, 'provider-drain'); began = true;
+          const value = await drainWork(); await barrier?.complete(); return value;
+        } catch (error) {
+          const rootCause = failures.capture(error, { stage: 'provider-drain', origin: 'provider', lifecycle: 'stop' });
+          await failRuntimeBarrier(runtime, barrier, error, 'provider-drain');
+          if (began) { fault ??= 'AGENT_PROVIDER_DRAIN_FAILED'; retired = true; phase = 'failed'; }
+          throw brandAgentFailure(failure('AGENT_PROVIDER_DRAIN_FAILED'), { rootCause });
+        }
       });
       draining = work;
       work.then(() => { if (!stopping && draining === work) draining = null; }, () => {});
@@ -402,38 +451,52 @@ export function createAgentNodeProvider({ directory, getContext, transport, now 
   }
   function stop() {
     if (stopping) return stopping;
-    let barrier;
-    try { barrier = beginRuntimeBarrier(runtime, 'provider-stop'); }
-    catch (error) {
-      const rootCause = failures.capture(error, { stage: 'provider-stop', origin: 'provider', lifecycle: 'stop' });
-      failRuntimeBarrier(runtime, barrier, error, 'provider-stop');
-      return Promise.reject(brandAgentFailure(failure('AGENT_PROVIDER_STOP_FAILED'), { rootCause }));
-    }
-    const wasRunning = phase === 'running';
-    retired = true; phase = phase === 'idle' ? 'stopped' : 'stopping';
-    const quiet = wasRunning ? Promise.resolve().then(() => transport.quiesce?.()) : Promise.resolve(); quiet.catch(() => {});
-    if (service) { serviceClosing = service.close(); serviceClosing.catch(() => {}); }
-    stopping = (async () => {
-      if (starting) { try { await starting; } catch { if (fault) throw failure(fault); } }
-      await quiet;
-      if (transportStarted) await transport.quiesce?.();
-      await closeHTTP();
-      if (serviceClosing) await serviceClosing;
-      if (service) await service.close();
-      if (rootStat) { await ensureDrain(); verifyRoot(); }
-      if (transportStarted) { insist(await transport.stop() !== false, 'AGENT_PROVIDER_STOP_FAILED'); transportStarted = false; }
-      if (rootStat) {
-        if (releaseClient) { releaseClient(); releaseClient = null; } token = null;
-        await replyPolicy.close(); await historyView.close(); await store.close();
-        if (releaseOwner) { verifyRoot(); releaseOwner(); releaseOwner = null; }
+    stopping = Promise.resolve().then(async () => {
+      let barrier, began = false;
+      try {
+        barrier = await beginRuntimeBarrier(runtime, 'provider-stop'); began = true;
+        const wasRunning = phase === 'running';
+        retired = true; phase = phase === 'idle' ? 'stopped' : 'stopping';
+        let first = null;
+        const settle = async work => {
+          try { return await work(); }
+          catch (error) {
+            first ??= { error };
+            failures.capture(error, { stage: 'provider-stop', origin: 'provider', lifecycle: 'stop' });
+          }
+        };
+        const observe = error => { failures.capture(error, { stage: 'provider-stop', origin: 'provider', lifecycle: 'stop' }); };
+        const quiet = wasRunning ? Promise.resolve().then(() => transport.quiesce?.()) : Promise.resolve(); quiet.catch(observe);
+        if (service) { serviceClosing = Promise.resolve().then(() => service.close()); serviceClosing.catch(observe); }
+        if (starting) await settle(async () => { try { await starting; } catch (error) { if (fault) throw error; } });
+        await settle(() => quiet);
+        if (transportStarted) await settle(() => transport.quiesce?.());
+        const joins = [() => closeHTTP(), () => join()];
+        if (serviceClosing) joins.push(() => serviceClosing);
+        else if (service) {
+          serviceClosing = Promise.resolve().then(() => service.close()); serviceClosing.catch(observe);
+          joins.push(() => serviceClosing);
+        }
+        await settle(() => joinResources(joins, 'provider-stop'));
+        if (rootStat) { await settle(() => ensureDrain()); await settle(() => verifyRoot()); }
+        if (transportStarted) await settle(async () => {
+          insist(await transport.stop() !== false, 'AGENT_PROVIDER_STOP_FAILED'); transportStarted = false;
+        });
+        if (rootStat) await settle(() => joinResources([() => replyPolicy.close(), () => historyView.close()], 'provider-stop'));
+        await settle(() => join());
+        if (first) throw first.error; // All real joins settled; failed work keeps the leases.
+        if (rootStat) {
+          await store.close();
+          if (releaseClient) { await releaseClient(); releaseClient = null; } token = null;
+          if (releaseOwner) { verifyRoot(); await releaseOwner(); releaseOwner = null; }
+        }
+        await barrier?.complete(); phase = 'stopped'; return snapshot();
+      } catch (error) {
+        const rootCause = failures.capture(error, { stage: 'provider-stop', origin: 'provider', lifecycle: 'stop' });
+        await failRuntimeBarrier(runtime, barrier, error, 'provider-stop');
+        if (began) { fault ??= 'AGENT_PROVIDER_STOP_FAILED'; phase = 'failed'; }
+        throw brandAgentFailure(failure('AGENT_PROVIDER_STOP_FAILED'), { rootCause });
       }
-      barrier?.complete(); phase = 'stopped'; return snapshot();
-    })().catch(async error => {
-      const rootCause = failures.capture(error, { stage: 'provider-stop', origin: 'provider', lifecycle: 'stop' });
-      failRuntimeBarrier(runtime, barrier, error, 'provider-stop'); fault ??= 'AGENT_PROVIDER_STOP_FAILED'; phase = 'failed';
-      try { await closeHTTP(); } catch {}
-      if (transportStarted) { try { await transport.stop(); } catch {} }
-      throw brandAgentFailure(failure('AGENT_PROVIDER_STOP_FAILED'), { rootCause });
     });
     return stopping;
   }

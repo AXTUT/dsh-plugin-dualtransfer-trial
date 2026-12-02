@@ -3,7 +3,9 @@
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { assertRuntimeCapability, beginRuntimeBarrier, failRuntimeBarrier, createFailureLatch, brandAgentFailure } from './agent-failure.mjs';
+import { types } from 'node:util';
+import { bindingResourcePaths, bindingResumeProofKeys, bindingResumeProofMatchesQuery } from './agent-binding-format.mjs';
+import { assertRuntimeCapability, beginRuntimeBarrierAsync as beginRuntimeBarrier, failRuntimeBarrierAsync as failRuntimeBarrier, createFailureLatch, brandAgentFailure } from './agent-failure.mjs';
 
 const HANDLE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const TRANSPORT_ID = /^[a-f0-9-]{36}$/;
@@ -19,6 +21,20 @@ const MAX_QUEUED = 10000;
 const MAX_JOURNAL_BYTES = 32 * 1024 * 1024;
 const SCHEMA = 1;
 const clone = value => structuredClone(value);
+// Unknown ownership is evidence, not a cleanup request. Keep unpublished cores,
+// confirmed leases and any FileHandles alive until an explicit recovery owner.
+const retainedOpenings = new Set();
+function assertSynchronous(assert, code) {
+  const value = assert();
+  if (value === false || value && typeof value.then === 'function') fail(code);
+}
+// A raw/pure test runtime must opt in to an explicit synchronous authority seam.
+// Production callers use the facade's guard; a status projection is not a guard.
+export function createRuntimeAuthorityGuard(runtime, assertAuthority) {
+  if (typeof runtime?.assertHealthy === 'function') return () => assertSynchronous(() => runtime.assertHealthy(), 'AGENT_AUTHORITY_RETIRED');
+  if (typeof assertAuthority !== 'function') fail('AGENT_OWNERSHIP_CAPABILITY_REQUIRED');
+  return () => assertSynchronous(assertAuthority, 'AGENT_AUTHORITY_RETIRED');
+}
 
 export class CoreError extends Error {
   constructor(code) { super(code); this.name = 'CoreError'; this.code = code; }
@@ -59,11 +75,25 @@ export function notificationPrompt(handle) {
 
 // Only the enclosing whole-runtime protocol may acquire/recover this lease.
 // No PID probe, recovery lock, pathname unlink or swallowed release failure.
-async function releaseLock(lock) { lock.release(); }
-async function acquireLock(directory, runtime) {
+async function releaseLock(lock) { await lock.release(); }
+async function acquireLock(directory, runtime, resume, assertOpening) {
   assertRuntimeCapability(runtime);
   if (runtime === undefined) fail('AGENT_OWNERSHIP_CAPABILITY_REQUIRED');
-  const release = runtime.acquire(path.join(directory, 'owner.lock'), { pid: process.pid, nonce: randomUUID() });
+  let release;
+  if (resume?.grantId) {
+    if (typeof runtime.inspectExistingBinding !== 'function' || typeof runtime.acquireExistingBinding !== 'function') resumeFail('NATIVE_REQUIRED');
+    const observed = await runtime.inspectExistingBinding(resume.binding.sessionId); assertOpening();
+    const grant = observed.grant;
+    const kind = resume.bindingId === grant.originalHostBindingId ? 'host'
+      : resume.bindingId === grant.originalSessionBindingId ? 'session' : null;
+    if (grant.grantId !== resume.grantId || grant.originalSessionId !== resume.binding.sessionId || kind === null) resumeFail('BINDING');
+    if (!grant.resources[kind] || grant.resources[kind].generation !== resume.generation) resumeFail('GENERATION');
+    if (resume.binding.revision !== (kind === 'host' ? grant.original.hostRevision : 1)) resumeFail('BINDING');
+    release = await runtime.acquireExistingBinding({ sessionId: resume.binding.sessionId, grantId: resume.grantId, kind },
+      observed.digest, { pid: process.pid, nonce: randomUUID() });
+  } else {
+    release = await runtime.acquire(path.join(directory, 'owner.lock'), { pid: process.pid, nonce: randomUUID() });
+  }
   if (typeof release !== 'function') fail('LOCK_FAILED');
   return { release, runtime };
 }
@@ -103,32 +133,188 @@ function validateState(state, binding) {
   } else if (state.records.some(r => r.state === 'batched')) fail('CORRUPT_JOURNAL');
 }
 
+const MAX_RESUME_BYTES = MAX_JOURNAL_BYTES;
+const RESUME_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\s\S])/;
+const RESUME_ROOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\s\S])/;
+const RESUME_HASH = /^[0-9a-f]{64}$(?![\s\S])/;
+const RESUME_FILE_ID = /^[0-9a-f]{32}$(?![\s\S])/;
+const RESUME_ID_KEYS = ['dev', 'ino', 'birth'];
+const RESUME_WIN_KEYS = [...RESUME_ID_KEYS, 'nodeDev', 'nodeIno', 'nodeBirth', 'nativeFileId'];
+const resumeFail = reason => fail(`AGENT_CORE_RESUME_${reason}_HOLD`);
+const resumeHash = value => createHash('sha256').update(value).digest('hex');
+const resumeU64 = value => typeof value === 'string' && /^(?:0|[1-9][0-9]{0,19})$(?![\s\S])/.test(value)
+  && BigInt(value) <= 0xffffffffffffffffn;
+function resumeData(value, keys) {
+  if (!value || typeof value !== 'object' || types.isProxy(value) || Array.isArray(value)
+    || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) resumeFail('INPUT');
+  const descriptors = Object.getOwnPropertyDescriptors(value), own = Reflect.ownKeys(descriptors);
+  if (own.length !== keys.length || keys.some(key => !Object.hasOwn(descriptors, key))
+    || own.some(key => typeof key !== 'string' || !keys.includes(key) || !descriptors[key].enumerable
+      || !Object.hasOwn(descriptors[key], 'value'))) resumeFail('INPUT');
+  return Object.fromEntries(keys.map(key => [key, descriptors[key].value]));
+}
+function resumeIdentity(value) {
+  // Inspect descriptors only after rejecting proxies; no caller getter/trap runs.
+  if (!value || typeof value !== 'object' || types.isProxy(value)) resumeFail('INPUT');
+  const keys = Reflect.ownKeys(value), windows = keys.some(key => RESUME_WIN_KEYS.slice(3).includes(key));
+  const identity = resumeData(value, windows ? RESUME_WIN_KEYS : RESUME_ID_KEYS);
+  if (!resumeU64(identity.dev) || !resumeU64(identity.birth) || identity.birth === '0') resumeFail('IDENTITY');
+  if (windows) {
+    if (typeof identity.ino !== 'string' || !RESUME_FILE_ID.test(identity.ino) || /^0+$/.test(identity.ino)
+      || identity.nativeFileId !== identity.ino
+      || !['nodeDev', 'nodeIno', 'nodeBirth'].every(key => resumeU64(identity[key]) && identity[key] !== '0')) resumeFail('IDENTITY');
+  } else if (!resumeU64(identity.ino) || identity.ino === '0') resumeFail('IDENTITY');
+  return Object.freeze(identity);
+}
+function resumeFile(value, withRaw = false) {
+  const file = resumeData(value, withRaw ? ['identity', 'bytes', 'sha256', 'raw'] : ['identity', 'bytes', 'sha256']);
+  const identity = resumeIdentity(file.identity);
+  if (!Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.bytes > MAX_RESUME_BYTES
+    || typeof file.sha256 !== 'string' || !RESUME_HASH.test(file.sha256)) resumeFail('JOURNAL');
+  if (withRaw && (typeof file.raw !== 'string' || !file.raw.isWellFormed()
+    || Buffer.byteLength(file.raw, 'utf8') !== file.bytes || resumeHash(file.raw) !== file.sha256)) resumeFail('JOURNAL');
+  return Object.freeze({ ...file, identity });
+}
+function getCoreResume(options) {
+  if (!options || !['object', 'function'].includes(typeof options)) return null;
+  // An inherited/accessor/Proxy resume is never silently treated as a new Core.
+  for (let current = options; current !== null; current = Object.getPrototypeOf(current)) {
+    if (types.isProxy(current)) resumeFail('INPUT');
+    const descriptor = Object.getOwnPropertyDescriptor(current, 'resume');
+    if (!descriptor) continue;
+    if (current !== options || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value')) resumeFail('INPUT');
+    const resume = resumeData(descriptor.value, ['generation', 'directoryIdentity', 'journal']);
+    if (typeof resume.generation !== 'string' || !RESUME_UUID.test(resume.generation)) resumeFail('GENERATION');
+    const directoryIdentity = resumeIdentity(resume.directoryIdentity), journal = resumeFile(resume.journal);
+    if (Object.keys(directoryIdentity).length !== Object.keys(journal.identity).length) resumeFail('IDENTITY');
+    return Object.freeze({ generation: resume.generation, directoryIdentity, journal });
+  }
+  return null;
+}
+function getCoreGrant(options) {
+  if (!options || !['object', 'function'].includes(typeof options)) return null;
+  for (let current = options; current !== null; current = Object.getPrototypeOf(current)) {
+    if (types.isProxy(current)) resumeFail('INPUT');
+    const descriptor = Object.getOwnPropertyDescriptor(current, 'grantId');
+    if (!descriptor) continue;
+    if (current !== options || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value')
+      || typeof descriptor.value !== 'string' || !RESUME_ROOT_ID.test(descriptor.value)) resumeFail('INPUT');
+    return descriptor.value;
+  }
+  return null;
+}
+function validateResumeState(serialized, resume) {
+  let state;
+  try { state = JSON.parse(serialized); } catch { resumeFail('STATE'); }
+  try { validateState(state, resume.binding); }
+  catch (error) { if (error instanceof CoreError && error.code === 'BINDING_MISMATCH') resumeFail('BINDING'); resumeFail('STATE'); }
+  if (state.generation !== resume.generation) resumeFail('GENERATION');
+  return state;
+}
+async function inspectCoreResume(runtime, resume, assertAuthority) {
+  assertAuthority();
+  const query = { bindingId: resume.bindingId, ...(resume.grantId != null && { grantId: resume.grantId }), cursor: false };
+  const value = await runtime.inspectBindingResume(query, resume.expected);
+  assertAuthority();
+  const proof = resumeData(value, bindingResumeProofKeys(query));
+  if (!bindingResumeProofMatchesQuery(proof, query) || typeof proof.rootId !== 'string' || !RESUME_ROOT_ID.test(proof.rootId)
+    || /^0+-0+-0+-0+-0+$/.test(proof.rootId) || proof.cursor !== null) resumeFail('PROOF');
+  const directoryIdentity = resumeIdentity(proof.directoryIdentity), bindingIdentity = resumeIdentity(proof.bindingIdentity);
+  const coreIdentity = resumeIdentity(proof.coreIdentity), journal = resumeFile(proof.core, true);
+  const identitySize = Object.keys(resume.directoryIdentity).length;
+  if ([directoryIdentity, bindingIdentity, coreIdentity, journal.identity]
+    .some(identity => Object.keys(identity).length !== identitySize)) resumeFail('IDENTITY');
+  if (journal.bytes !== resume.journal.bytes || journal.sha256 !== resume.journal.sha256) resumeFail('JOURNAL_CHANGED');
+  validateResumeState(journal.raw, resume);
+  assertAuthority();
+  if (!resume.expected) {
+    // These are expectations, never authority: every later call must obtain a
+    // fresh Native proof. Only raw Root physicalIdentity/historicalSame may map
+    // enrolled cross-boot device IDs; Core never drops/rewrites identity fields.
+    return Object.freeze({ schema: proof.schema, rootId: proof.rootId,
+      ...(resume.grantId != null && { bindingId: resume.bindingId, grantId: resume.grantId }), directoryIdentity, bindingIdentity,
+      coreIdentity: resume.directoryIdentity, cursor: null, core: resume.journal });
+  }
+  // The raw body never escapes this call or replaces the actual fs journal read.
+}
+
 export async function openCore(options) {
+  const requestedResume = getCoreResume(options), grantId = getCoreGrant(options);
   if (!options || typeof options.directory !== 'string' || !path.isAbsolute(options.directory) ||
       !validBinding(options.binding) || typeof options.isEnabled !== 'function' ||
       !['resolve', 'followup', 'flush'].every(name => typeof options.dispatcher?.[name] === 'function')) fail('INVALID_OPTIONS');
   assertRuntimeCapability(options.runtime);
   if (options.runtime === undefined || typeof options.runtime.prepareDirectory !== 'function') fail('AGENT_OWNERSHIP_CAPABILITY_REQUIRED');
   const directory = path.resolve(options.directory);
-  await options.runtime.prepareDirectory(directory);
-  const lock = await acquireLock(directory, options.runtime);
+  if (grantId !== null && !requestedResume) resumeFail('PROOF_REQUIRED');
+  let resume = null;
+  if (requestedResume || grantId !== null) {
+    const bindingDirectory = path.dirname(directory), bindingName = path.basename(bindingDirectory);
+    if (directory !== options.directory || path.basename(path.dirname(bindingDirectory)) !== 'host'
+      || !bindingName.startsWith('binding-') || !RESUME_UUID.test(bindingName.slice(8))) resumeFail('DIRECTORY');
+    const paths = bindingResourcePaths({ bindingId: bindingName.slice(8), grantId });
+    if (path.basename(directory) !== path.posix.basename(paths.coreDirectory)) resumeFail('DIRECTORY');
+    if (requestedResume) {
+      if (grantId !== null && requestedResume.generation === grantId) resumeFail('GENERATION');
+      if (typeof options.runtime.inspectBindingResume !== 'function') resumeFail('PROOF_REQUIRED');
+      resume = Object.freeze({ ...requestedResume, bindingId: bindingName.slice(8), grantId,
+        binding: Object.freeze({ sessionId: options.binding.sessionId, revision: options.binding.revision }) });
+    }
+  } else if (path.basename(directory).toUpperCase().startsWith('CORE-')) resumeFail('DIRECTORY');
+  const runtimeAuthority = createRuntimeAuthorityGuard(options.runtime, options.assertAuthority);
+  const assertOpening = () => {
+    runtimeAuthority();
+    if (options.assertAuthority !== undefined) {
+      if (typeof options.assertAuthority !== 'function') fail('INVALID_OPTIONS');
+      assertSynchronous(options.assertAuthority, 'AGENT_AUTHORITY_RETIRED');
+    }
+    runtimeAuthority();
+  };
+  let lock, core;
+  const preserveUnknown = () => {
+    try { runtimeAuthority(); } catch (authorityError) {
+      core?.invalidate(authorityError);
+      retainedOpenings.add({ directory, runtime: options.runtime, lock, core, error: authorityError });
+      throw authorityError;
+    }
+  };
   try {
-    const core = new InboxCore(options, directory, lock);
-    await core.initialize();
+    assertOpening();
+    if (resume) {
+      const expected = await inspectCoreResume(options.runtime, resume, assertOpening); assertOpening();
+      resume = Object.freeze({ ...resume, expected });
+      await inspectCoreResume(options.runtime, resume, assertOpening); assertOpening();
+    }
+    await options.runtime.prepareDirectory(directory); assertOpening();
+    lock = await acquireLock(directory, options.runtime, resume, assertOpening); assertOpening();
+    if (resume) { await inspectCoreResume(options.runtime, resume, assertOpening); assertOpening(); }
+    core = new InboxCore(options, directory, lock, resume);
+    await core.initialize(); core.assertActive();
     return core;
   } catch (error) {
+    preserveUnknown();
     const rootCause = createFailureLatch().capture(error, { stage: 'opening-core', origin: 'core', lifecycle: 'bind' });
-    try { await releaseLock(lock); }
-    catch (cleanup) { failRuntimeBarrier(options.runtime, null, cleanup, 'opening-core'); throw brandAgentFailure(cleanup, { rootCause }); }
+    try {
+      runtimeAuthority();
+      if (lock) { await releaseLock(lock); runtimeAuthority(); }
+      core?.unsubscribeTerminal?.();
+    } catch (cleanup) {
+      try { runtimeAuthority(); } catch (authorityError) {
+        retainedOpenings.add({ directory, runtime: options.runtime, lock, core, error: authorityError });
+        throw authorityError;
+      }
+      await failRuntimeBarrier(options.runtime, null, cleanup, 'opening-core'); throw brandAgentFailure(cleanup, { rootCause });
+    }
     throw brandAgentFailure(error instanceof CoreError ? error : new CoreError('STORAGE_OPEN_FAILED'), { rootCause });
   }
 }
 
 class InboxCore {
-  constructor(options, directory, lock) {
+  constructor(options, directory, lock, resume = null) {
     this.directory = directory;
     this.journalPath = path.join(directory, 'journal.json');
-    this.binding = Object.freeze({ sessionId: options.binding.sessionId, revision: options.binding.revision });
+    this.binding = resume?.binding ?? Object.freeze({ sessionId: options.binding.sessionId, revision: options.binding.revision });
+    this.resume = resume;
     this.dispatcher = options.dispatcher;
     this.isEnabled = options.isEnabled;
     this.clock = options.clock ?? Date.now;
@@ -140,7 +326,31 @@ class InboxCore {
     this.closing = false;
     this.closed = false;
     this.closePromise = null;
+    this.pendingCalls = new Set();
+    this.failures = createFailureLatch();
     this.state = null;
+    this.authorityError = null;
+    this.runtimeAuthority = createRuntimeAuthorityGuard(options.runtime, options.assertAuthority);
+    this.assertIdentity = options.assertAuthority;
+    this.retainedFiles = new Set();
+    this.temporaryPaths = new Set();
+    this.unsubscribeTerminal = typeof options.runtime.onTerminal === 'function'
+      ? options.runtime.onTerminal(error => this.invalidate(error)) : null;
+  }
+  invalidate(error) {
+    if (this.authorityError) return;
+    try { this.authorityError = error instanceof Error ? error : new CoreError('AGENT_AUTHORITY_RETIRED'); }
+    catch { this.authorityError = new CoreError('AGENT_AUTHORITY_RETIRED'); }
+  }
+  assertRuntimeHealthy() {
+    if (this.authorityError) throw this.authorityError;
+    try { this.runtimeAuthority(); }
+    catch (error) { this.invalidate(error); throw error; }
+  }
+  assertActive() {
+    this.assertRuntimeHealthy();
+    if (this.assertIdentity !== undefined) assertSynchronous(this.assertIdentity, 'AGENT_AUTHORITY_RETIRED');
+    this.assertRuntimeHealthy();
   }
   now() {
     let value;
@@ -148,73 +358,143 @@ class InboxCore {
     if (!Number.isSafeInteger(value) || value < 0) fail('INVALID_CLOCK');
     return value;
   }
-  async initialize() {
-    let state;
+  async readResumeState() {
+    this.assertActive();
+    let bytes;
     try {
-      const stat = await fs.lstat(this.journalPath);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_JOURNAL_BYTES) fail('CORRUPT_JOURNAL');
-      try { state = JSON.parse(await fs.readFile(this.journalPath, 'utf8')); } catch { fail('CORRUPT_JOURNAL'); }
+      const stat = await fs.lstat(this.journalPath); this.assertActive();
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== this.resume.journal.bytes
+        || stat.size < 1 || stat.size > MAX_RESUME_BYTES) resumeFail('JOURNAL');
+      bytes = await fs.readFile(this.journalPath); this.assertActive();
     } catch (error) {
+      this.assertActive();
       if (error instanceof CoreError) throw error;
-      if (error?.code !== 'ENOENT') fail('STATE_READ_FAILED');
-      state = { schema: SCHEMA, binding: this.binding, generation: randomUUID(), records: [], attempts: [], batch: null };
+      if (error?.code === 'ENOENT') resumeFail('JOURNAL_MISSING');
+      resumeFail('JOURNAL_READ');
+    }
+    if (!Buffer.isBuffer(bytes) || bytes.length !== this.resume.journal.bytes
+      || resumeHash(bytes) !== this.resume.journal.sha256) resumeFail('JOURNAL_CHANGED');
+    const serialized = bytes.toString('utf8');
+    if (!serialized.isWellFormed() || !Buffer.from(serialized, 'utf8').equals(bytes)) resumeFail('JOURNAL');
+    const state = validateResumeState(serialized, this.resume);
+    // Prove the original Native directory/file identities again after fs returns;
+    // an earlier raw body or a pathname read alone never proves an unchanged file.
+    await inspectCoreResume(this.lock.runtime, this.resume, () => this.assertActive()); this.assertActive();
+    return state;
+  }
+  async initialize() {
+    this.assertActive();
+    let state;
+    if (this.resume) {
+      state = await this.readResumeState(); this.assertActive();
+    } else {
+      try {
+        const stat = await fs.lstat(this.journalPath); this.assertActive();
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_JOURNAL_BYTES) fail('CORRUPT_JOURNAL');
+        try {
+          const serialized = await fs.readFile(this.journalPath, 'utf8'); this.assertActive();
+          state = JSON.parse(serialized);
+        } catch { this.assertActive(); fail('CORRUPT_JOURNAL'); }
+      } catch (error) {
+        this.assertActive();
+        if (error instanceof CoreError) throw error;
+        if (error?.code !== 'ENOENT') fail('STATE_READ_FAILED');
+        state = { schema: SCHEMA, binding: this.binding, generation: randomUUID(), records: [], attempts: [], batch: null };
+      }
     }
     validateState(state, this.binding);
-    if (state.batch?.phase === 'submitting') {
+    const recoveredSubmitting = state.batch?.phase === 'submitting';
+    if (recoveredSubmitting) {
       state.batch.phase = 'uncertain';
       state.batch.reason = 'RECOVERED_SUBMITTING';
     }
-    await this.commit(state);
+    if (!this.resume || recoveredSubmitting) { await this.commit(state); this.assertActive(); }
+    else { this.assertActive(); this.state = state; }
   }
   enqueue(action) {
+    try { this.assertActive(); } catch (error) { return Promise.reject(error); }
     if (this.closing || this.closed) return Promise.reject(new CoreError('CLOSED'));
-    const operation = this.tail.then(() => {
+    const operation = this.tail.then(async () => {
+      this.assertActive();
       if (this.closed) fail('CLOSED');
-      return action();
+      const result = await action(); this.assertActive(); return result;
     });
     this.tail = operation.catch(() => {});
     return operation;
   }
   async commit(next) {
+    this.assertActive();
     const serialized = JSON.stringify(next);
     if (Buffer.byteLength(serialized, 'utf8') > MAX_JOURNAL_BYTES) fail('JOURNAL_FULL');
     const temporary = path.join(this.directory, `journal-${randomUUID()}.tmp`);
+    this.temporaryPaths.add(temporary);
     let file;
     try {
-      file = await fs.open(temporary, 'wx', 0o600);
-      await file.writeFile(serialized, 'utf8');
-      await file.sync();
-      await file.close(); file = null;
-      await fs.rename(temporary, this.journalPath);
+      this.assertActive(); file = await fs.open(temporary, 'wx', 0o600);
+      this.retainedFiles.add(file); this.assertActive();
+      await file.writeFile(serialized, 'utf8'); this.assertActive();
+      await file.sync(); this.assertActive();
+      await file.close(); this.retainedFiles.delete(file); file = null; this.assertActive();
+      await fs.rename(temporary, this.journalPath); this.assertActive();
+      this.temporaryPaths.delete(temporary);
     } catch {
-      if (file) { try { await file.close(); } catch { /* fail closed */ } }
-      try { await fs.unlink(temporary); } catch { /* only this call's random temp */ }
-      fail('STATE_WRITE_FAILED');
+      // A write/open/rename already submitted to the OS is not cancelled. Unknown
+      // authority preserves its handle/path; it never starts cleanup I/O.
+      this.assertRuntimeHealthy();
+      if (file) {
+        try { await file.close(); this.retainedFiles.delete(file); } catch { /* fail closed */ }
+        this.assertRuntimeHealthy();
+      }
+      try { await fs.unlink(temporary); this.temporaryPaths.delete(temporary); } catch { /* only this call's random temp */ }
+      this.assertActive(); fail('STATE_WRITE_FAILED');
     }
-    this.state = next;
+    this.assertActive(); this.state = next;
     // Directory fsync is not available on every Windows filesystem. The file was
     // flushed before atomic rename; power-loss durability is not overclaimed.
     let directoryFile;
-    try { directoryFile = await fs.open(this.directory, 'r'); await directoryFile.sync(); }
-    catch { /* documented filesystem limitation */ }
-    finally { if (directoryFile) try { await directoryFile.close(); } catch { /* no state mutation */ } }
+    try {
+      this.assertActive(); directoryFile = await fs.open(this.directory, 'r');
+      this.retainedFiles.add(directoryFile); this.assertActive();
+      await directoryFile.sync(); this.assertActive();
+    } catch { this.assertActive(); /* documented filesystem limitation */ }
+    finally {
+      this.assertRuntimeHealthy();
+      if (directoryFile) {
+        try { await directoryFile.close(); this.retainedFiles.delete(directoryFile); } catch { /* no state mutation */ }
+        this.assertRuntimeHealthy();
+      }
+    }
   }
   emit(event, details = {}) {
+    this.assertActive();
     try { this.logger({ event, ...details }); } catch { /* logging cannot alter delivery */ }
+    this.assertActive();
   }
   async call(operation) {
+    this.assertActive();
     let timer;
+    // A timeout retires only the caller's wait, never the underlying operation.
+    const pending = Promise.resolve().then(async () => {
+      this.assertActive(); const result = await operation(); this.assertRuntimeHealthy(); return result;
+    });
+    this.pendingCalls.add(pending);
+    // Adapter failures belong to their caller; close still joins the real work
+    // and independently verifies Runtime health and the durable release ACK.
+    pending.then(() => this.pendingCalls.delete(pending), () => this.pendingCalls.delete(pending));
     try {
-      return await Promise.race([
-        Promise.resolve().then(operation),
+      const result = await Promise.race([
+        pending,
         new Promise((_, reject) => { timer = setTimeout(() => reject(new CoreError('ADAPTER_TIMEOUT')), this.timeoutMs); }),
       ]);
-    } finally { clearTimeout(timer); }
+      this.assertActive(); return result;
+    } catch (error) { this.assertActive(); throw error; }
+    finally { clearTimeout(timer); }
   }
   async enabled() {
+    this.assertActive();
     if (this.closing || this.closed) return false;
-    try { return await this.call(() => this.isEnabled()) === true && !this.closing; }
-    catch { return false; }
+    try { const enabled = await this.call(() => this.isEnabled()); this.assertActive(); return enabled === true && !this.closing; }
+    catch { this.assertActive(); return false; }
   }
   snapshot() {
     const batch = this.state.batch;
@@ -260,6 +540,7 @@ class InboxCore {
     });
   }
   async freezeBatch() {
+    this.assertActive();
     if (this.state.batch) return;
     const selected = [];
     let bytes = 0;
@@ -279,6 +560,7 @@ class InboxCore {
     this.emit('batch-frozen', { size: selected.length, bytes });
   }
   async uncertain(reason) {
+    this.assertActive();
     const next = clone(this.state);
     next.batch.phase = 'uncertain'; next.batch.reason = reason;
     await this.commit(next);
@@ -287,36 +569,40 @@ class InboxCore {
   }
   dispatchNext() {
     return this.enqueue(async () => {
-      await this.freezeBatch();
+      await this.freezeBatch(); this.assertActive();
       if (!this.state.batch) return { ...this.snapshot(), outcome: 'idle' };
       if (this.state.batch.phase !== 'pending') return { ...this.snapshot(), outcome: 'not-pending' };
-      if (!await this.enabled()) return { ...this.snapshot(), outcome: 'disabled' };
+      const enabled = await this.enabled(); this.assertActive();
+      if (!enabled) return { ...this.snapshot(), outcome: 'disabled' };
       const now = this.now();
       const recent = this.state.attempts.filter(time => time > now - RATE_WINDOW_MS);
       if (recent.length >= RATE_LIMIT) return { ...this.snapshot(), outcome: 'cooldown',
         retryAfterMs: Math.max(1, Math.min(...recent) + RATE_WINDOW_MS - now) };
       let resolved;
-      try { resolved = await this.call(() => this.dispatcher.resolve({ ...this.binding })); }
-      catch { return { ...this.snapshot(), outcome: 'blocked', reason: 'TARGET_UNAVAILABLE' }; }
+      try { resolved = await this.call(() => this.dispatcher.resolve({ ...this.binding })); this.assertActive(); }
+      catch { this.assertActive(); return { ...this.snapshot(), outcome: 'blocked', reason: 'TARGET_UNAVAILABLE' }; }
       if (!resolved || resolved.sessionId !== this.binding.sessionId || resolved.target === undefined || resolved.target === null)
         return { ...this.snapshot(), outcome: 'blocked', reason: 'TARGET_MISMATCH' };
       const target = resolved.target;
-      if (!await this.enabled()) return { ...this.snapshot(), outcome: 'disabled' };
+      const enabledBefore = await this.enabled(); this.assertActive();
+      if (!enabledBefore) return { ...this.snapshot(), outcome: 'disabled' };
       const next = clone(this.state);
       next.batch.phase = 'submitting'; next.batch.submittingAt = this.now();
       next.attempts = [...recent, next.batch.submittingAt];
-      await this.commit(next); // Must be durable before the first potentially effectful call.
+      await this.commit(next); this.assertActive(); // Durable before the potentially effectful call.
       const { handle, requestId } = this.state.batch;
       let submission;
       try {
         submission = await this.call(() => this.dispatcher.followup({ target, ...this.binding,
           requestId, mode: 'queue', nonhuman: true, prompt: notificationPrompt(handle) }));
-      } catch { return this.uncertain('FOLLOWUP_FAILED'); }
-      if (!await this.enabled()) return this.uncertain('DISABLED_DURING_SUBMISSION');
+        this.assertActive();
+      } catch { this.assertActive(); return this.uncertain('FOLLOWUP_FAILED'); }
+      const enabledAfterSubmission = await this.enabled(); this.assertActive();
+      if (!enabledAfterSubmission) return this.uncertain('DISABLED_DURING_SUBMISSION');
       let receipt;
-      try { receipt = await this.call(() => this.dispatcher.flush({ target, submission, requestId })); }
-      catch { return this.uncertain('FLUSH_FAILED'); }
-      const enabledAfter = await this.enabled();
+      try { receipt = await this.call(() => this.dispatcher.flush({ target, submission, requestId })); this.assertActive(); }
+      catch { this.assertActive(); return this.uncertain('FLUSH_FAILED'); }
+      const enabledAfter = await this.enabled(); this.assertActive();
       if (receipt?.accepted !== true || receipt.requestId !== requestId) return this.uncertain('FLUSH_NOT_CONFIRMED');
       const accepted = clone(this.state);
       accepted.batch.phase = 'accepted'; accepted.batch.acceptedAt = this.now();
@@ -346,21 +632,25 @@ class InboxCore {
   }
   close() {
     if (this.closePromise) return this.closePromise;
-    const failures = createFailureLatch();
-    let barrier;
-    try { barrier = beginRuntimeBarrier(this.lock.runtime, 'core-close'); }
-    catch (error) {
-      const rootCause = failures.capture(error, { stage: 'core-close', origin: 'core', lifecycle: 'stop' });
-      failRuntimeBarrier(this.lock.runtime, barrier, error, 'core-close');
-      this.closePromise = Promise.reject(brandAgentFailure(error, { rootCause })); this.closePromise.catch(() => {}); return this.closePromise;
-    }
-    this.closing = true;
-    this.closePromise = this.tail.then(async () => {
-      await releaseLock(this.lock);
-      barrier?.complete(); this.closed = true;
-    }).catch(error => {
-      const rootCause = failures.capture(error, { stage: 'core-close', origin: 'core', lifecycle: 'stop' });
-      failRuntimeBarrier(this.lock.runtime, barrier, error, 'core-close'); throw brandAgentFailure(error, { rootCause });
+    const failures = this.failures;
+    // Publish the join before the first await; the durable barrier must still
+    // acknowledge before admissions retire or the lease is released.
+    this.closePromise = Promise.resolve().then(async () => {
+      let barrier;
+      try {
+        this.assertRuntimeHealthy();
+        barrier = await beginRuntimeBarrier(this.lock.runtime, 'core-close'); this.assertRuntimeHealthy();
+        this.closing = true;
+        await this.tail; this.assertRuntimeHealthy();
+        do { await Promise.allSettled([...this.pendingCalls]); this.assertRuntimeHealthy(); } while (this.pendingCalls.size > 0);
+        await releaseLock(this.lock); this.assertRuntimeHealthy();
+        await barrier?.complete(); this.assertRuntimeHealthy(); this.closed = true;
+        this.unsubscribeTerminal?.();
+      } catch (error) {
+        this.assertRuntimeHealthy();
+        const rootCause = failures.capture(error, { stage: 'core-close', origin: 'core', lifecycle: 'stop' });
+        await failRuntimeBarrier(this.lock.runtime, barrier, error, 'core-close'); throw brandAgentFailure(error, { rootCause });
+      }
     });
     return this.closePromise;
   }

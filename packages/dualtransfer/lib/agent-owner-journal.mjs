@@ -2,6 +2,11 @@
 // original Runtime's anchored native/broker operations, never pathname writes.
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { assertMaintenanceTransition, validateMaintenanceState, MIN_MAINTENANCE_READER } from './agent-owner-history-format.mjs';
+import { validateBindingNamespaces, assertBindingNamespaceTransition, BINDING_NAMESPACE_READER } from './agent-binding-format.mjs';
+
+const RETIREMENT_READER = 6;
+const RECOVERY_PARENTS = new Set(['', 'peer', 'peer/identity', 'provider', 'provider/messages', 'host', '.runtime-ownership-v2']);
 
 const PROTOCOL = 'dsh-owner-set-v2';
 const LIMIT = 4 * 1024 * 1024;
@@ -52,7 +57,7 @@ function parse(text) {
 
 export function createOwnerJournal({ rootId, parentIdentity, inspectFile, createFile, appendFile,
   closeFile, listNames, effect, validateState, physicalIdentity = value => value,
-  rootMarkerName = () => null, validateRecord = () => {} }) {
+  rootMarkerName = () => null, validateRecord = () => {}, bootstrapSha256 }) {
   const parent = identity(parentIdentity);
   let active = null, index = 0, sequence = 0, recordHash = ZERO;
   let lastCommittedState = null, fenced = false, selectedMarker = null, fault = null;
@@ -60,6 +65,58 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
   function writable() { if (fault) refuse('OWNER_JOURNAL_TRANSITION_UNCERTAIN'); }
   function sameIdentity(a, b) {
     return isDeepStrictEqual(physicalIdentity(identity(a)), physicalIdentity(identity(b)));
+  }
+  function validateRetirement(value) {
+    if (!object(value) || !Object.hasOwn(value, 'retirement')) return;
+    const retired = value.retirement;
+    if (!exact(retired, ['schema', 'minReader', 'entries', 'parents']) || retired.schema !== 1
+      || retired.minReader !== RETIREMENT_READER || !object(retired.entries) || !object(retired.parents) || !object(value.entries)
+      || new Set([...Object.keys(value.entries), ...Object.keys(retired.entries)]).size > 128) refuse('OWNER_RETIREMENT_STATE');
+    for (const entry of Object.values(retired.entries)) {
+      if (!object(entry) || entry.released !== true) refuse('OWNER_RETIREMENT_STATE');
+      identity(entry.identity); identity(entry.parent);
+    }
+    for (const parent of Object.values(retired.parents)) identity(parent);
+  }
+  function normalized(value) {
+    const next = clone(value);
+    for (const key of ['rootIdentity', 'bootstrapIdentity', 'journalIdentity']) {
+      if (next[key] !== null) next[key] = physicalIdentity(identity(next[key]));
+    }
+    for (const parents of [next.parents, next.retirement?.parents]) {
+      for (const [name, expected] of Object.entries(parents ?? {})) parents[name] = physicalIdentity(identity(expected));
+    }
+    for (const entries of [next.entries, next.retirement?.entries]) {
+      for (const entry of Object.values(entries ?? {})) {
+        entry.identity = physicalIdentity(identity(entry.identity)); entry.parent = physicalIdentity(identity(entry.parent));
+      }
+    }
+    return next;
+  }
+  // Reconstruct an already-recorded checkpoint for verification, never emit one.
+  function releasedCheckpointState(previous) {
+    if (!object(previous) || previous.phase !== 'stopped' || previous.pending !== null
+      || !Array.isArray(previous.barriers) || previous.barriers.length
+      || !object(previous.entries) || Object.values(previous.entries).some(entry => entry.released !== true)) refuse('OWNER_RETIREMENT_UNCERTAIN');
+    validateRetirement(previous);
+    const next = clone(previous);
+    next.retirement ??= { schema: 1, minReader: RETIREMENT_READER, entries: {}, parents: {} };
+    Object.assign(next.retirement.entries, next.entries);
+    next.entries = {};
+    for (const [name, expected] of Object.entries(next.parents ?? {})) {
+      if (RECOVERY_PARENTS.has(name)) continue;
+      next.retirement.parents[name] = expected; delete next.parents[name];
+    }
+    return next;
+  }
+  function retirementTransition(previous, event, next) {
+    validateRetirement(previous); validateRetirement(next);
+    if (event === 'recovery-checkpoint') {
+      if (!isDeepStrictEqual(normalized(releasedCheckpointState(previous)), normalized(next))) refuse('OWNER_RETIREMENT_BINDING');
+    } else if (Object.hasOwn(previous ?? {}, 'retirement')) {
+      if (!Object.hasOwn(next, 'retirement')) refuse('OWNER_RETIREMENT_DOWNGRADE');
+      if (!isDeepStrictEqual(normalized(previous).retirement, normalized(next).retirement)) refuse('OWNER_RETIREMENT_BINDING');
+    } else if (Object.hasOwn(next, 'retirement')) refuse('OWNER_RETIREMENT_BINDING');
   }
   function sameDescriptor(recorded, actual) {
     return object(recorded) && sameIdentity(recorded.identity, actual.identity)
@@ -109,21 +166,43 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
     return { basename: current.basename, identity: clone(current.identity), bytes: current.bytes,
       sha256: current.sha256, lastSequence, lastRecordHash };
   }
-  function encode(event, state, next, previous, headerHash) {
-    const payload = { schema: headerHash === undefined ? 2 : 3, protocol: PROTOCOL, rootId,
+  function readerFloor(state) {
+    const namespaces = validateBindingNamespaces(state);
+    return Math.max(2, Object.hasOwn(state ?? {}, 'maintenance') ? MIN_MAINTENANCE_READER : 2,
+      Object.hasOwn(state ?? {}, 'retirement') ? RETIREMENT_READER : 2, namespaces ? BINDING_NAMESPACE_READER : 2);
+  }
+  function encode(event, state, next, previous, headerHash, budgetOnly = false) {
+    if (!budgetOnly) { validateMaintenanceState(state); validateRetirement(state); }
+    const payload = { schema: readerFloor(state) + (headerHash === undefined ? 0 : 1), protocol: PROTOCOL, rootId,
       sequence: next, previous, event, ...(headerHash === undefined ? {} : { headerHash }), state: clone(state) };
     const hash = sha(Buffer.from(JSON.stringify(payload)));
     return { raw: bytesOf({ ...payload, hash }), hash, state: payload.state, sequence: next };
   }
-  function decode(record, expectedSequence, previous, checkpoint = false, prefix) {
+  function decode(record, expectedSequence, previous, checkpoint = false, prefix, previousState, context) {
     const { hash, ...payload } = record;
-    if (record.schema !== (checkpoint ? 3 : 2) || record.protocol !== PROTOCOL || record.rootId !== rootId
+    if (!exact(record, ['schema', 'protocol', 'rootId', 'sequence', 'previous', 'event', 'state', 'hash', ...(checkpoint ? ['headerHash'] : [])])
+      || record.schema !== readerFloor(record.state) + (checkpoint ? 1 : 0)
+      || record.protocol !== PROTOCOL || record.rootId !== rootId
       || record.sequence !== expectedSequence || !Number.isSafeInteger(record.sequence)
       || record.previous !== previous || !HASH.test(hash ?? '')
       || sha(Buffer.from(JSON.stringify(payload))) !== hash) refuse('OWNER_JOURNAL_CHAIN');
     validateState(record.state);
+    validateMaintenanceState(record.state);
+    retirementTransition(previousState, record.event, record.state);
+    assertBindingNamespaceTransition(previousState, record.event, record.state);
+    assertMaintenanceTransition(previousState, record.event, record.state, context);
+    if (Object.hasOwn(record.state, 'maintenance') && (!HASH.test(bootstrapSha256 ?? '')
+      || record.state.maintenance.prior.bootstrapSha256 !== bootstrapSha256)) refuse('OWNER_MAINTENANCE_BINDING');
     validateRecord(record, checkpoint, prefix);
     return { state: record.state, hash, sequence: record.sequence };
+  }
+  function checkTransition(event, state) {
+    if (['maintenance-intent', 'maintenance-commit', 'recovery-checkpoint'].includes(event)) refuse('OWNER_HISTORY_READ_ONLY');
+    retirementTransition(lastCommittedState, event, state);
+    assertBindingNamespaceTransition(lastCommittedState, event, state);
+    assertMaintenanceTransition(lastCommittedState, event, state, { rootId, sameIdentity });
+    if (Object.hasOwn(state, 'maintenance') && (!HASH.test(bootstrapSha256 ?? '')
+      || state.maintenance.prior.bootstrapSha256 !== bootstrapSha256)) refuse('OWNER_MAINTENANCE_BINDING');
   }
   function fenceValue(prefix, archive) {
     return { schema: 3, protocol: PROTOCOL, kind: 'migration-fence', rootId,
@@ -182,6 +261,14 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
     if (active) refuse('OWNER_JOURNAL_UNAVAILABLE');
     const legacy = inspect(LEGACY);
     let tip = { sequence: 0, hash: ZERO, state: null }, hasFence = false;
+    let priorSnapshots = [];
+    function consume(value, checkpoint, prefix, end) {
+      const decoded = decode(value, safeNext(tip.sequence), tip.hash, checkpoint, prefix, tip.state,
+        { rootId, priorSnapshots, sameIdentity });
+      if (!checkpoint) priorSnapshots = [];
+      priorSnapshots.push({ state: clone(decoded.state), boundary: prefix(end) });
+      return decoded;
+    }
     const texts = lines(legacy.raw);
     let offset = 0;
     for (const [position, text] of texts.entries()) {
@@ -190,10 +277,11 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
         if (position !== texts.length - 1 || !tip.state) refuse('OWNER_JOURNAL_FENCE_INVALID');
         checkFence(value, line, legacy, legacy.raw.subarray(0, offset), tip);
         hasFence = true;
+        priorSnapshots.push({ state: clone(tip.state), boundary: descriptor(legacy, tip.sequence, tip.hash) });
       } else {
         const fencedEnd = position === texts.length - 2 && parse(texts.at(-1)).schema === 3;
-        tip = decode(value, safeNext(tip.sequence), tip.hash, false,
-          recordPrefix(legacy, offset + line.length, value, fencedEnd));
+        tip = consume(value, false,
+          recordPrefix(legacy, offset + line.length, value, fencedEnd), offset + line.length);
       }
       offset += line.length;
     }
@@ -220,8 +308,8 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
       if (!bytesOf(checkpointValue).equals(checkpointRaw)) refuse('OWNER_JOURNAL_CHECKPOINT');
       if (sha(Buffer.concat([headerRaw, checkpointRaw])) !== marker.prefixHash) refuse('OWNER_JOURNAL_COMMIT');
       let segmentOffset = headerRaw.length + checkpointRaw.length;
-      const checkpoint = decode(checkpointValue, safeNext(tip.sequence), tip.hash, true,
-        recordPrefix(segment, segmentOffset, checkpointValue));
+      const checkpoint = consume(checkpointValue, true,
+        recordPrefix(segment, segmentOffset, checkpointValue), segmentOffset);
       if (!sameIdentity(checkpoint.state.journalIdentity, segment.identity)) refuse('OWNER_JOURNAL_IDENTITY');
       const transportDev = identity(checkpoint.state.journalIdentity).dev;
       if (identity(header.parent).dev !== transportDev || identity(header.predecessor.identity).dev !== transportDev) refuse('OWNER_JOURNAL_IDENTITY');
@@ -232,7 +320,7 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
       for (const text of parts.slice(2)) {
         const value = parse(text);
         segmentOffset += Buffer.byteLength(text + '\n');
-        tip = decode(value, safeNext(tip.sequence), tip.hash, false, recordPrefix(segment, segmentOffset, value));
+        tip = consume(value, false, recordPrefix(segment, segmentOffset, value), segmentOffset);
         if (!sameIdentity(tip.state.journalIdentity, segment.identity)) refuse('OWNER_JOURNAL_IDENTITY');
       }
       previousFile = segment; lastMarker = markerFile;
@@ -257,6 +345,7 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
     if (active || persisting || fault) refuse('OWNER_JOURNAL_UNAVAILABLE');
     persisting = true;
     try {
+      checkTransition('initialize', state);
       const first = encode('initialize', state, 1, ZERO);
       active = create(LEGACY, first.raw, true);
       sequence = 1; recordHash = first.hash; lastCommittedState = clone(first.state);
@@ -271,9 +360,10 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
   function freshBudget(event, state, generation, nextIndex, predecessor, newIdentity) {
     const header = bytesOf(headerValue(generation, nextIndex, predecessor));
     const checkpointState = clone(lastCommittedState); checkpointState.journalIdentity = clone(newIdentity);
-    const checkpoint = encode('checkpoint', checkpointState, safeNext(sequence), recordHash, sha(header));
+    const budgetOnly = newIdentity === BOUND_ID;
+    const checkpoint = encode('checkpoint', checkpointState, safeNext(sequence), recordHash, sha(header), budgetOnly);
     const eventState = clone(state); eventState.journalIdentity = clone(newIdentity);
-    const original = encode(event, eventState, safeNext(sequence, 2), checkpoint.hash);
+    const original = encode(event, eventState, safeNext(sequence, 2), checkpoint.hash, undefined, budgetOnly);
     if (header.length + checkpoint.raw.length + original.raw.length > LIMIT) refuse('OWNER_JOURNAL_LIMIT');
     return { header, checkpoint, original };
   }
@@ -331,6 +421,7 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
     try {
       writable();
       if (persisting || transitioning || !active || !lastCommittedState) refuse('OWNER_JOURNAL_UNAVAILABLE');
+      checkTransition(event, state);
       const record = encode(event, state, safeNext(sequence), recordHash);
       const wanted = active.bytes + record.raw.length;
       let fits = wanted <= LIMIT;
@@ -357,6 +448,7 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
     if (!active || !lastCommittedState) refuse('OWNER_JOURNAL_UNAVAILABLE');
     persisting = true;
     try {
+      checkTransition(event, state);
       const record = encode(event, state, safeNext(sequence), recordHash);
       const wanted = active.bytes + record.raw.length;
       let fits = wanted <= LIMIT;

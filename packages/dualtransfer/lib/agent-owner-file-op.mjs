@@ -8,6 +8,7 @@ import net from 'node:net';
 import { probeProcessIdentity } from './agent-owner-platform.mjs';
 
 const LIMIT = 4 * 1024 * 1024;
+const CORE_LIMIT = 32 * 1024 * 1024;
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const identity = stat => ({ dev: String(stat.dev), ino: String(stat.ino), birth: String(stat.birthtimeNs) });
@@ -27,9 +28,9 @@ function noAcl(name) {
   });
   if (result.error || result.status !== 0 || /^\s*\d+:/m.test(result.stdout ?? '')) fail('OWNER_FS_ACL_UNVERIFIED');
 }
-function readWhole(fd) {
+function readWhole(fd, limit = LIMIT) {
   const size = fs.fstatSync(fd, { bigint: true }).size;
-  if (size < 0n || size > BigInt(LIMIT)) fail('OWNER_FS_SIZE');
+  if (size < 0n || size > BigInt(limit)) fail('OWNER_FS_SIZE');
   const bytes = Buffer.alloc(Number(size));
   let read = 0;
   while (read < bytes.length) {
@@ -79,7 +80,9 @@ function operate(input) {
     if (input.expected && !same(current, input.expected)) fail('OWNER_FS_FILE_CHANGED');
     if (!same(current, identity(fs.lstatSync(input.name, { bigint: true })))) fail('OWNER_FS_FILE_CHANGED');
     noAcl(input.name);
-    const before = readWhole(fd);
+    // Existing business Core journals have always allowed 32 MiB. Only their
+    // read-only proof uses that capacity; owner records and writes keep LIMIT.
+    const before = readWhole(fd, input.action === 'inspect' && input.name === 'journal.json' ? CORE_LIMIT : LIMIT);
     if (input.expectedHash && digest(before) !== input.expectedHash) fail('OWNER_FS_BYTES_CHANGED');
     if (input.action === 'inspect') return { identity: current, sha256: digest(before), bytes: before.length, data: before.toString('base64') };
     if (!creating && (!input.expected || !/^[0-9a-f]{64}$/.test(input.expectedHash ?? ''))) fail('OWNER_FS_EXPECTED_REQUIRED');

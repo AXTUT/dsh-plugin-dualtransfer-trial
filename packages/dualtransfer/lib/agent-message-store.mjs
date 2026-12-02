@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { exclusiveFile, failure, safeDirectory, syncDir } from './private-fs.mjs';
-import { assertRuntimeCapability, beginRuntimeBarrier, failRuntimeBarrier, createFailureLatch, brandAgentFailure } from './agent-failure.mjs';
+import { assertRuntimeCapability, beginRuntimeBarrierAsync as beginRuntimeBarrier, failRuntimeBarrierAsync as failRuntimeBarrier, createFailureLatch, brandAgentFailure } from './agent-failure.mjs';
 
 const MAX_ITEMS = 10000;
 const MAX_BYTES = 32 * 1024 * 1024;
@@ -292,12 +292,13 @@ export function createAgentMessageStore({ directory, now = Date.now, runtime } =
       if (phase === 'open') return metadata();
       if (!opening) {
         phase = 'opening';
-        opening = Promise.resolve().then(() => {
+        opening = Promise.resolve().then(async () => {
           if (gateClosed) throw failure('AGENT_STORE_CLOSED');
           safeDirectory(directory, { create: true }); directoryStat = verifyDirectory();
           assert(fs.readdirSync(directory).every(name => name === FILE || name === LOCK), 'AGENT_STORE_DIRECTORY_CONFLICT');
           const value = { schema: 1, pid: process.pid, nonce: randomUUID() };
-          release = runtime === undefined ? exclusiveFile(lockname, value) : runtime.acquire(lockname, value);
+          release = await (runtime === undefined ? exclusiveFile(lockname, value) : runtime.acquire(lockname, value));
+          verifyDirectory();
           const existing = readFile();
           if (existing) {
             let decoded; try { decoded = JSON.parse(existing.bytes.toString('utf8')); } catch { throw failure('AGENT_STORE_CORRUPT'); }
@@ -316,24 +317,22 @@ export function createAgentMessageStore({ directory, now = Date.now, runtime } =
     },
     async close() {
       if (!closing) {
-        let barrier;
-        try { barrier = beginRuntimeBarrier(runtime, 'store-close'); }
-        catch (error) {
-          const rootCause = failures.capture(error, { stage: 'store-close', origin: 'store', lifecycle: 'stop' });
-          failRuntimeBarrier(runtime, barrier, error, 'store-close');
-          closing = Promise.reject(brandAgentFailure(error, { rootCause })); closing.catch(() => {}); return closing;
-        }
-        gateClosed = true; phase = 'closing'; // Durable ownership barrier precedes admission retirement.
-        closing = (async () => {
-          if (opening) { try { await opening; } catch (error) { if (error.code !== 'AGENT_STORE_CLOSED' || release || state) throw error; } }
-          await queue;
-          if (fault) throw fixedError(fault);
-          if (state) flushFile();
-          if (release) { release(); release = null; }
-          barrier?.complete(); phase = 'closed'; return metadata();
-        })().catch(error => {
-          const rootCause = failures.capture(error, { stage: 'store-close', origin: 'store', lifecycle: 'stop' });
-          failRuntimeBarrier(runtime, barrier, error, 'store-close'); throw brandAgentFailure(fail(error), { rootCause });
+        // Memoize before the first asynchronous barrier, not after it.
+        closing = Promise.resolve().then(async () => {
+          let barrier;
+          try {
+            barrier = await beginRuntimeBarrier(runtime, 'store-close');
+            gateClosed = true; phase = 'closing'; // Durable ownership barrier precedes admission retirement.
+            if (opening) { try { await opening; } catch (error) { if (error.code !== 'AGENT_STORE_CLOSED' || release || state) throw error; } }
+            await queue;
+            if (fault) throw fixedError(fault);
+            if (state) flushFile();
+            if (release) { await release(); release = null; }
+            await barrier?.complete(); phase = 'closed'; return metadata();
+          } catch (error) {
+            const rootCause = failures.capture(error, { stage: 'store-close', origin: 'store', lifecycle: 'stop' });
+            await failRuntimeBarrier(runtime, barrier, error, 'store-close'); throw brandAgentFailure(fail(error), { rootCause });
+          }
         });
       }
       return closing;

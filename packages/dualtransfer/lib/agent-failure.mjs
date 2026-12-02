@@ -111,3 +111,14 @@ export function failRuntimeBarrier(runtime, barrier, error, stage) {
   try { barrier?.fail(code); } catch { /* Retain the primary failure and capability. */ }
   try { runtime?.fail(code, STAGES.has(stage) ? stage : 'ownership-barrier'); } catch { /* Unknown persistence is not success. */ }
 }
+// Async ownership facades must acknowledge the write-ahead barrier before any
+// resource is retired. Keep the synchronous helpers for existing direct users.
+export async function beginRuntimeBarrierAsync(runtime, stage) {
+  assertRuntimeCapability(runtime);
+  return runtime === undefined ? null : await runtime.beginBarrier(stage);
+}
+export async function failRuntimeBarrierAsync(runtime, barrier, error, stage) {
+  const code = safeFailureCode(error);
+  try { await barrier?.fail(code); } catch { /* Retain the primary failure and capability. */ }
+  try { await runtime?.fail(code, STAGES.has(stage) ? stage : 'ownership-barrier'); } catch { /* Unknown persistence is not success. */ }
+}
