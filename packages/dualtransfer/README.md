@@ -1,10 +1,15 @@
-# DualTransfer 0.2.5
+# DualTransfer 0.2.6
 
 Mac 和 Windows 使用同一个 `dsh-plugin-dualtransfer` 安装包。`0.2.0` 保留 `7.0.public.2` 的会话关联、逐目标发送结果和确认规则，修复在退出 DSH 或重启电脑时，关停中断导致下次打开报 `OWNER_RECOVERY_INCOMPLETE · controller-stop` 的一种情况。
 
 下次打开时，插件会先核实旧进程确已结束或属于同一台电脑的上一次启动，并复核原来的记录。通过后按原流程完成收尾，续用原绑定、配对、消息和读取位置。不需清锁或重新绑定。记录或进程状态无法核实时，不强行接管。
 
 0.2.1 修复退役后重新绑定：确认「绑定当前对话」后，如果旧操作已退役且未处于绑定或就绪状态，会改用新编号再提交一次。查询、刷新和取消不会换号。
+
+## 0.2.6：会话收发历史与 Windows 关停恢复
+
+- 「消息历史」开始记录升级后发生的多会话收发。每条显示发送和接收会话的名称，缺少名称时用 Session ID 区分；群发按收件目标分别记投递结果。每个会话最多保留最近 200 条、共 1 MiB，不补录旧版未保存或已清除的消息。
+- Windows 的原协作关闭中断时，如果旧 DSH 已退出、旧 PID 被另一进程复用，插件会在核验旧身份和原数据后沿原流程恢复；不操作使用该 PID 的新进程。旧进程仍活或证据不足时继续拦截。
 
 ## 0.2.5：修复重新配对后绑定失败
 
@@ -27,7 +32,7 @@ Mac 和 Windows 使用同一个 `dsh-plugin-dualtransfer` 安装包。`0.2.0` �
 
 ## 安装与环境
 
-通过 DSH「插件」安装同一份 `.tgz`。公开发行后，也可在插件管理器填入 `dsh-plugin-dualtransfer@0.2.5`。如管理器提示需重开 DSH，正常退出并重新打开应用即可。公开下载与校验值见 [Release](https://github.com/AXTUT/dsh-plugin-dualtransfer-trial/releases)。
+通过 DSH「插件」安装同一份 `.tgz`。公开发行后，也可在插件管理器填入 `dsh-plugin-dualtransfer@0.2.6`。如管理器提示需重开 DSH，正常退出并重新打开应用即可。公开下载与校验值见 [Release](https://github.com/AXTUT/dsh-plugin-dualtransfer-trial/releases)。
 
 - Node.js 24+；DSH 版本范围仍是 `0.2.1-rc.2 || >=0.2.2-rc.1 <0.2.3-0`。Git 项目操作另需 Git 2.38+。
 - 包内保留 macOS 通用原生程序和 Windows x64 控制台程序，不新增 Linux 或 Windows ARM64 支持。Windows 仍要求 build 22621 或更新、`C:\Windows`、.NET Framework 4.8 及符合原权限要求的本地 NTFS 目录；长安装路径只使用指向同一文件且通过校验的现有短入口。

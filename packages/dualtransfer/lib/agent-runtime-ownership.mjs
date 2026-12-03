@@ -991,23 +991,39 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
         const oldKey = sha(Buffer.from(oldScope + ':io:' + JSON.stringify(oldRoot)));
         if (oldKey !== ioGuardKey) await probeIoGuard(oldKey);
       }
+      let reusedOwner = null;
+      const isReuse = evidence => evidence.state === 'reused' && evidence.code === 'OWNER_PROCESS_REUSED';
       if (interruptedStop || active.length || (process.platform === 'win32' && state.owner && state.owner.boot !== identity.boot)) {
-        const evidence = platform.probeProcessIdentity(state.owner);
-        const sameBoot = state.owner.boot === identity.boot;
+        const owner = state.owner, evidence = platform.probeProcessIdentity(owner);
+        const sameBoot = owner.boot === identity.boot;
         const dead = evidence.state === 'dead' && (!interruptedStop || sameBoot && evidence.code === 'OWNER_PROCESS_ABSENT');
-        if (!dead) {
+        // Native reports reuse only after checking boot and namespace and reading
+        // creation time on the opened process handle. Require the recorded form
+        // emitted by Windows; a noncanonical FILETIME is not an old identity.
+        if (interruptedStop && process.platform === 'win32' && owner.platform === 'win32'
+          && owner.platform === identity.platform && sameBoot && owner.guardScope === identity.guardScope
+          && isReuse(evidence) && typeof owner.birth === 'string' && /^[1-9][0-9]{0,19}$/.test(owner.birth)
+          && BigInt(owner.birth) <= 0xffffffffffffffffn) reusedOwner = owner;
+        if (!dead && !reusedOwner) {
           if (readOnlyHost && !interruptedStop) throw refusal(evidence.code ?? 'OWNER_PROCESS_UNKNOWN');
           const stable = rootStore?.stableRoot();
           if (!stable || sameBoot || evidence.state === 'active' || /REUSED/.test(evidence.code ?? '')
             || ((interruptedStop || process.platform === 'win32')
               && (evidence.state !== 'unknown' || evidence.code !== 'OWNER_NATIVE_BOOT_MISMATCH'))) throw refusal(evidence.code ?? 'OWNER_PROCESS_UNKNOWN');
-          const prior = platform.previousBootEvidence(state.owner, root, stable);
+          const prior = platform.previousBootEvidence(owner, root, stable);
           if (prior.state !== 'prior-boot' || prior.code !== 'OWNER_PROCESS_PRIOR_BOOT') throw refusal(prior.code ?? 'OWNER_PROCESS_UNKNOWN');
         }
       }
       const recoveryProofs = readOnlyHost ? validateReadOnlyHostFailure()
         : interruptedStop ? validateInterruptedControllerStop(active) : [];
       const interruptedBarriers = interruptedStop || readOnlyHost ? JSON.stringify(state.barriers) : null;
+      const recheckReuse = () => {
+        if (!reusedOwner) return;
+        const evidence = platform.probeProcessIdentity(reusedOwner);
+        if (!isReuse(evidence)) throw refusal(evidence.code ?? 'OWNER_PROCESS_UNKNOWN');
+      };
+      // Reconfirm the same OLD identity; a changed result is not this proof.
+      recheckReuse();
       // All old bytes/parents/members and the FINAL owner are proven first.
       const recovery = active.length ? randomUUID() : null;
       const nextRunId = randomUUID();
@@ -1042,7 +1058,9 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
             action: 'create', data: original.raw.toString('base64') });
           seams.afterBackup?.({ index, role: entry.role });
         }
-        // Revalidate the complete old set after backup and before any retirement.
+        // Refuse a changed process observation after the backup await, then
+        // revalidate the complete old set before any retirement.
+        recheckReuse();
         for (const name of active) {
           const entry = state.entries[name];
           inspect(path.join(root, name), entry.identity, entry.sha256);

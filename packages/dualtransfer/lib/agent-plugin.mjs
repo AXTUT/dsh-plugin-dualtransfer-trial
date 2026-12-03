@@ -14,6 +14,7 @@ import { createAgentPeerTransport, isAgentPeerExistingScopeUnavailable } from '.
 import { readAgentPeerPairingSummary } from './agent-peer-identity.mjs';
 import { createAgentHostBinding, isAgentHostRetryableReadError } from './agent-host-binding.mjs';
 import { createAgentSessionHost } from './agent-session-host.mjs';
+import { sessionHistoryPage } from './agent-session-history.mjs';
 import { createRuntimeOwnership } from './agent-runtime-async.mjs';
 import { beginRuntimeBarrierAsync, failRuntimeBarrierAsync, createFailureLatch, brandAgentFailure, getAgentFailureDetails, safeFailureCode } from './agent-failure.mjs';
 
@@ -865,6 +866,17 @@ export function createAgentOnlyController({ ctx, defineTool, createUserMessage, 
     if (!SESSION.test(payload?.sessionId || '')) throw failure('INVALID_INPUT');
     if (signal?.aborted) throw failure('INVALID_CONTEXT');
     const healthy = observeOwnership();
+    if (action === 'history') {
+      if (ownershipError) throw brandAgentFailure(ownershipError, { rootCause: failures.snapshot(), drain: drainDiagnostic });
+      const deviceId = healthy && phase === 'running' && runtime ? peer?.snapshot()?.deviceId : null;
+      if (!UUID.test(deviceId || '')) return sessionHistoryPage({ ...payload, deviceId: null, directory: null });
+      assertRuntimeAuthority(); check(assert);
+      // Read the local display ledger without registering a route, opening a
+      // mailbox, querying the peer or requiring an Agent binding.
+      const value = sessionHost ? sessionHost.history(payload, assert, signal)
+        : sessionHistoryPage({ ...payload, deviceId, directory: directory() });
+      assertRuntimeAuthority(); check(assert); return value;
+    }
     if (healthy) ensureSessionHost();
     if (action === 'status') {
       const value = (healthy ? sessionHost?.status(payload.sessionId) : null) ?? {

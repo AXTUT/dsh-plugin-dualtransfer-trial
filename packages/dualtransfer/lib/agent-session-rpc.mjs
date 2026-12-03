@@ -3,7 +3,7 @@
 import { types } from 'node:util';
 const SESSION = /^session-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
-const KEYS = { status: ['sessionId'], register: ['sessionId', 'confirm', 'label'], unregister: ['sessionId', 'confirm'],
+const KEYS = { status: ['sessionId'], history: ['sessionId', 'beforeSeq', 'limit'], register: ['sessionId', 'confirm', 'label'], unregister: ['sessionId', 'confirm'],
   unregisterTarget: ['sessionId', 'confirm', 'targetSessionId'], remoteSending: ['sessionId', 'confirm', 'targetDeviceId', 'targetSessionId', 'enabled'],
   prepareAssociation: ['sessionId', 'targetDeviceId', 'targetSessionId'],
   associate: ['sessionId', 'confirm', 'targetDeviceId', 'targetSessionId', 'enabled', 'confirmationId'],
@@ -29,16 +29,19 @@ export function createAgentSessionRpcHandler(ctx, connection, controller, resolv
         ? Object.getOwnPropertyDescriptor(payload, key) : undefined;
       const all = action === 'send' && !!data('allAssociated');
       const removing = action === 'prepareAssociation' && !!data('enabled');
+      const observing = action === 'status' || action === 'history';
       const preparing = action === 'prepareGroupSend' || action === 'prepareAssociation';
       const needsProof = all || action === 'associate';
       if (needsProof && !data('confirmationId')) fail('SESSION_CONFIRMATION_REQUIRED');
       exact(payload, all ? ['sessionId', 'confirm', 'allAssociated', 'confirmationId']
         : removing ? [...KEYS.prepareAssociation, 'enabled', 'associationRevision'] : KEYS[action]);
       if (typeof payload.sessionId !== 'string' || !SESSION.test(payload.sessionId)
-        || (action !== 'status' && !preparing && payload.confirm !== true) || all && payload.allAssociated !== true
+        || (!observing && !preparing && payload.confirm !== true) || all && payload.allAssociated !== true
         || needsProof && (typeof payload.confirmationId !== 'string' || !UUID.test(payload.confirmationId))
         || removing && (payload.enabled !== false || typeof payload.associationRevision !== 'string' || !UUID.test(payload.associationRevision))
         || (action === 'register' && (typeof payload.label !== 'string' || payload.label.length > 80 || /[\u0000-\u001f\u007f]/u.test(payload.label)))) fail('INVALID_INPUT');
+      if (action === 'history' && (!(payload.beforeSeq === null || Number.isSafeInteger(payload.beforeSeq) && payload.beforeSeq > 0)
+        || !Number.isSafeInteger(payload.limit) || payload.limit < 1 || payload.limit > 20)) fail('INVALID_INPUT');
       if (['unregisterTarget', 'remoteSending', 'associate', 'prepareAssociation'].includes(action) || action === 'send' && !all) {
         if (typeof payload.targetSessionId !== 'string' || !SESSION.test(payload.targetSessionId)) fail('INVALID_INPUT');
       }

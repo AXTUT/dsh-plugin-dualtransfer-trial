@@ -1,6 +1,6 @@
 # Git 项目协作
 
-Mac 和 Windows 使用同一个 `dsh-plugin-dualtransfer@0.2.5` 安装包。这次修复关停中断后的恢复，Git 项目协作的入口和流程不变。安装要求和平台验收范围见 [README](<../README.md>)。
+Mac 和 Windows 使用同一个 `dsh-plugin-dualtransfer@0.2.6` 安装包。这次修复关停中断后的恢复，Git 项目协作的入口和流程不变。安装要求和平台验收范围见 [README](<../README.md>)。
 
 ## 选择协作方式
 

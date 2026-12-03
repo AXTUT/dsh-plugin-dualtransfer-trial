@@ -2197,6 +2197,57 @@ window.__ModuleLoader__.load({
         || value.passed !== true || !Number.isFinite(value.roundTripMs) || value.roundTripMs < 0 || value.roundTripMs > 30000) return null;
       return { protocol: value.protocol, nonce, passed: true, roundTripMs: value.roundTripMs };
     }
+    Object.assign(MESSAGES['zh-CN'], {
+      sessionHistoryTitle: '会话收发记录', sessionHistoryLegacy: 'Agent 绑定记录',
+      sessionHistoryLegacyClear: '「清空展示历史」仅清空下方的原 Agent 绑定展示记录，不删除会话收发记录。',
+      sessionHistoryRetention: '只记录升级后新发生的会话收发；每个会话最多保留最近 200 条、总计最多 1 MiB。',
+      sessionHistoryDelivery: '状态仅表示投递，不代表已读或模型完成。发送失败仅对应本条记录的目标会话。',
+      sessionHistoryRefresh: '刷新会话收发记录', sessionHistoryOlder: '读取更多会话收发记录',
+      sessionHistoryEmpty: '本会话暂无收发记录。', sessionHistoryDisconnected: '请连接本机 Host 后刷新。',
+      sessionHistoryUnavailable: '当前服务未运行或会话收发记录暂不可用；这不表示本会话没有记录。',
+      sessionHistoryUnsupported: '当前 Host 版本不支持会话收发记录，请升级后刷新。',
+      sessionHistoryReadFailed: '读取会话收发记录失败，请重试。',
+      sessionHistoryWriteFailed: '有些新记录未能保存；下方已保存的记录仍可查看。',
+      sessionHistoryLimited: '已达到保留上限，部分更早记录不再保留。',
+      sessionHistorySource: '发送会话', sessionHistoryTarget: '接收会话',
+      sessionHistoryLocal: '本机', sessionHistoryDevice: '设备 {id}',
+      sessionHistoryInQueued: '已进入本机会话队列', sessionHistoryOutQueued: '已进入投递队列',
+      sessionHistoryAccepted: '投递已受理', sessionHistoryFailed: '发送给此目标失败', sessionHistoryUncertain: '投递回执未确认',
+    });
+    Object.assign(MESSAGES['zh-TW'], {
+      sessionHistoryTitle: '工作階段收發紀錄', sessionHistoryLegacy: 'Agent 綁定紀錄',
+      sessionHistoryLegacyClear: '「清空顯示歷史」只會清空下方原有的 Agent 綁定顯示紀錄，不會刪除工作階段收發紀錄。',
+      sessionHistoryRetention: '只記錄升級後的新收發；每個工作階段最多保留最近 200 筆、總計最多 1 MiB。',
+      sessionHistoryDelivery: '狀態只表示投遞，不代表已讀或模型已完成。傳送失敗只對應這筆紀錄的目標工作階段。',
+      sessionHistoryRefresh: '重新整理工作階段收發紀錄', sessionHistoryOlder: '讀取更多工作階段收發紀錄',
+      sessionHistoryEmpty: '此工作階段尚無收發紀錄。', sessionHistoryDisconnected: '請連接本機 Host 後重新整理。',
+      sessionHistoryUnavailable: '目前服務未執行或收發紀錄暫時無法使用；這不代表此工作階段沒有紀錄。',
+      sessionHistoryUnsupported: '目前 Host 版本不支援工作階段收發紀錄，請升級後重新整理。',
+      sessionHistoryReadFailed: '讀取工作階段收發紀錄失敗，請重試。',
+      sessionHistoryWriteFailed: '部分新紀錄未能儲存；下方已儲存的紀錄仍可查看。',
+      sessionHistoryLimited: '已達保留上限，部分較舊的紀錄已不再保留。',
+      sessionHistorySource: '傳送工作階段', sessionHistoryTarget: '接收工作階段',
+      sessionHistoryLocal: '本機', sessionHistoryDevice: '裝置 {id}',
+      sessionHistoryInQueued: '已進入本機工作階段佇列', sessionHistoryOutQueued: '已進入投遞佇列',
+      sessionHistoryAccepted: '投遞已受理', sessionHistoryFailed: '傳送至此目標失敗', sessionHistoryUncertain: '投遞回執未確認',
+    });
+    Object.assign(MESSAGES.en, {
+      sessionHistoryTitle: 'Session message history', sessionHistoryLegacy: 'Agent binding history',
+      sessionHistoryLegacyClear: '“Clear displayed history” only clears the original Agent binding records below. It does not delete Session message history.',
+      sessionHistoryRetention: 'Only new Session messages after the upgrade are recorded. Each Session keeps up to the latest 200 records and up to 1 MiB in total.',
+      sessionHistoryDelivery: 'Statuses describe delivery, not whether a message was read or the model finished. A send failure applies only to the recipient on that record.',
+      sessionHistoryRefresh: 'Refresh Session message history', sessionHistoryOlder: 'Load more Session messages',
+      sessionHistoryEmpty: 'No messages recorded for this Session yet.', sessionHistoryDisconnected: 'Connect to the local Host and refresh.',
+      sessionHistoryUnavailable: 'The service is not running or Session history is temporarily unavailable. This does not mean the Session has no records.',
+      sessionHistoryUnsupported: 'This Host version does not support Session message history. Update it and refresh.',
+      sessionHistoryReadFailed: 'Could not read Session message history. Try again.',
+      sessionHistoryWriteFailed: 'Some new records could not be saved. Previously saved records remain available below.',
+      sessionHistoryLimited: 'The retention limit was reached. Some older records are no longer kept.',
+      sessionHistorySource: 'Sending Session', sessionHistoryTarget: 'Receiving Session',
+      sessionHistoryLocal: 'This device', sessionHistoryDevice: 'Device {id}',
+      sessionHistoryInQueued: 'Queued in the local Session', sessionHistoryOutQueued: 'Queued for delivery',
+      sessionHistoryAccepted: 'Accepted for delivery', sessionHistoryFailed: 'Delivery to this recipient failed', sessionHistoryUncertain: 'Delivery receipt unconfirmed',
+    });
     function systemLocale() {
       const system = typeof navigator === 'object' ? navigator : window.navigator;
       const candidates = [...(Array.isArray(system?.languages) ? system.languages : []), system?.language]
@@ -2743,6 +2794,72 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
       if (!Array.isArray(o) || o.length > limit || Reflect.ownKeys(o).length !== o.length + 1) return false;
       for (let i = 0; i < o.length; i++) if (!sessionData(o, i)) return false;
       return true;
+    }
+    const SESSION_HISTORY_PROTOCOL = 'dualtransfer-session-history-v1';
+    const SESSION_HISTORY_PAGE_LIMIT = 20, SESSION_HISTORY_PAGE_BYTES = 64 * 1024;
+    const SESSION_HISTORY_RECORDS = 200, SESSION_HISTORY_BYTES = 1024 * 1024;
+    const HISTORY_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
+    const historyUuid = value => typeof value === 'string' && value.length === 36 && HISTORY_UUID.test(value);
+    const historyDeviceId = value => historyUuid(value) && value === value.toLowerCase();
+    const historySeq = value => Number.isSafeInteger(value) && value > 0;
+    const cleanHistoryLabel = value => value.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, '').trim();
+    function projectSessionHistory(raw, sessionId, beforeSeq) {
+      const invalid = () => { throw new Error('SESSION_REPLY_INVALID'); };
+      const keys = ['protocol', 'sessionId', 'deviceId', 'available', 'items', 'hasMore', 'nextBeforeSeq', 'limited'];
+      if (raw && Object.hasOwn(raw, 'recordingError')) keys.push('recordingError');
+      if (typeof sessionId !== 'string' || !SESSION.test(sessionId) || !(beforeSeq === null || historySeq(beforeSeq))
+        || !sessionExactRecord(raw, keys) || raw.protocol !== SESSION_HISTORY_PROTOCOL || raw.sessionId !== sessionId
+        || typeof raw.available !== 'boolean' || !(historyDeviceId(raw.deviceId) || (!raw.available && raw.deviceId === null))
+        || !sessionArray(raw.items, SESSION_HISTORY_PAGE_LIMIT) || typeof raw.hasMore !== 'boolean' || typeof raw.limited !== 'boolean') return invalid();
+      const recordingError = keys.length === 9 ? raw.recordingError : null;
+      if (!(recordingError === null || recordingError === 'SESSION_HISTORY_WRITE_FAILED')
+        || (!raw.available && (raw.items.length || raw.hasMore || raw.limited))) return invalid();
+      const encoder = new TextEncoder();
+      const items = [];
+      let previous = beforeSeq ?? Infinity, bytes = 0;
+      function endpoint(value) {
+        if (!sessionExactRecord(value, ['deviceId', 'sessionId', 'label']) || !historyDeviceId(value.deviceId)
+          || typeof value.sessionId !== 'string' || !SESSION.test(value.sessionId)
+          || typeof value.label !== 'string' || value.label.length > 80 || !value.label.isWellFormed()) return invalid();
+        return { deviceId: value.deviceId, sessionId: value.sessionId, label: value.label };
+      }
+      for (let i = 0; i < raw.items.length; i++) {
+        const row = raw.items[i];
+        if (!sessionExactRecord(row, ['seq', 'messageId', 'direction', 'source', 'target', 'text', 'createdAt', 'status', 'errorCode'])
+          || !historySeq(row.seq) || row.seq >= previous || !historyUuid(row.messageId)
+          || !['in', 'out'].includes(row.direction) || typeof row.text !== 'string' || row.text.length > 8192
+          || !row.text.isWellFormed() || encoder.encode(row.text).length > 8192
+          || !Number.isSafeInteger(row.createdAt) || row.createdAt < 0
+          || !(row.direction === 'in' ? row.status === 'queued' : ['queued', 'accepted', 'failed', 'uncertain'].includes(row.status))
+          || (['queued', 'accepted'].includes(row.status) ? row.errorCode !== null : !sessionCode(row.errorCode))) return invalid();
+        const source = endpoint(row.source), target = endpoint(row.target);
+        const local = row.direction === 'in' ? target : source;
+        if (local.sessionId !== sessionId || local.deviceId !== raw.deviceId) return invalid();
+        const item = { seq: row.seq, messageId: row.messageId, direction: row.direction, source, target, text: row.text,
+          createdAt: row.createdAt, status: row.status, errorCode: row.errorCode };
+        bytes += encoder.encode(JSON.stringify(item)).length;
+        if (bytes > SESSION_HISTORY_PAGE_BYTES) return invalid();
+        source.label = cleanHistoryLabel(source.label);
+        target.label = cleanHistoryLabel(target.label);
+        previous = row.seq; items.push(item);
+      }
+      if (raw.hasMore ? !items.length || raw.nextBeforeSeq !== previous : raw.nextBeforeSeq !== null) return invalid();
+      return { protocol: SESSION_HISTORY_PROTOCOL, sessionId, deviceId: raw.deviceId, available: raw.available, items,
+        hasMore: raw.hasMore, nextBeforeSeq: raw.nextBeforeSeq, limited: raw.limited, recordingError };
+    }
+    function appendSessionHistory(previous, page) {
+      if (!previous || !page.available) return page;
+      const items = previous.items.concat(page.items);
+      if (previous.sessionId !== page.sessionId || previous.deviceId !== page.deviceId || !previous.hasMore
+        || (page.items.length && page.items[0].seq >= previous.nextBeforeSeq)
+        || items.length > SESSION_HISTORY_RECORDS || (items.length === SESSION_HISTORY_RECORDS && page.hasMore)) throw new Error('SESSION_REPLY_INVALID');
+      const encoder = new TextEncoder();
+      let bytes = 0;
+      for (const item of items) {
+        bytes += encoder.encode(JSON.stringify(item)).length;
+        if (bytes > SESSION_HISTORY_BYTES) throw new Error('SESSION_REPLY_INVALID');
+      }
+      return { ...page, items, limited: previous.limited || page.limited };
     }
     function sessionAssociations(raw, registered, deviceId, sessionId) {
       const invalid = () => { throw new Error('SESSION_REPLY_INVALID'); };
@@ -3396,6 +3513,92 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
           `${text.selected}: ${selected.deviceId} / ${selected.sessionId}`) : null);
     }
 
+    function SessionHistory({ connection, sessionId, context, enabled, isCurrent, t, timestamp, cardStyle }) {
+      const pending = React.useRef(null), mounted = React.useRef(false);
+      const [state, setState] = React.useState(null);
+      const view = enabled && state?.context === context ? state : null;
+      const data = view?.data ?? null;
+      React.useLayoutEffect(() => {
+        mounted.current = true;
+        return () => {
+          // Unmount also covers workspace navigation (including Back and its close button).
+          mounted.current = false;
+          const request = pending.current; pending.current = null;
+          request?.abort();
+        };
+      }, [context, enabled]);
+      React.useEffect(() => {
+        if (enabled) void load();
+      }, [context, enabled]);
+      async function load(beforeSeq = null) {
+        if (!mounted.current || !enabled || !isCurrent() || pending.current) return;
+        const previous = beforeSeq === null ? null : data;
+        if (beforeSeq !== null && (!previous?.hasMore || previous.nextBeforeSeq !== beforeSeq)) return;
+        const abort = new AbortController(); pending.current = abort;
+        const live = () => pending.current === abort && !abort.signal.aborted && isCurrent();
+        setState({ context, data: previous, loading: true, error: null });
+        let timer, onAbort;
+        try {
+          const deadline = new Promise((_, reject) => {
+            onAbort = () => reject(new Error('INVALID_CONTEXT'));
+            abort.signal.addEventListener('abort', onAbort, { once: true });
+            timer = setTimeout(() => reject(new Error('RPC_TIMEOUT')), 20000);
+          });
+          const reply = await Promise.race([connection.rpc.call('/dualtransfer-rpc', 'session',
+            { action: 'history', payload: { sessionId, beforeSeq, limit: SESSION_HISTORY_PAGE_LIMIT } }, abort.signal), deadline]);
+          if (!live()) return;
+          if (reply?.ok === false && sessionCode(reply.error?.code)) throw new Error(reply.error.code);
+          if (!sessionExactRecord(reply, ['ok', 'value']) || reply.ok !== true) throw new Error('SESSION_REPLY_INVALID');
+          const page = appendSessionHistory(previous, projectSessionHistory(reply.value, sessionId, beforeSeq));
+          if (live()) setState({ context, data: page, loading: false, error: null });
+        } catch (cause) {
+          if (live()) {
+            const error = sessionCode(cause?.message) ? cause.message : 'SESSION_OPERATION_FAILED';
+            const retryable = error === 'RPC_TIMEOUT' || error === 'SESSION_HISTORY_READ_FAILED';
+            setState({ context, data: retryable ? previous : null, loading: false, error });
+          }
+        } finally {
+          clearTimeout(timer);
+          if (onAbort) abort.signal.removeEventListener('abort', onAbort);
+          if (pending.current === abort) pending.current = null;
+          if (!abort.signal.aborted) abort.abort();
+        }
+      }
+      const button = (key, action, attr) => React.createElement('button', { type: 'button', [attr]: true,
+        disabled: !enabled || view?.loading === true, onClick: action,
+        style: { alignSelf: 'flex-start', padding: '6px 10px', borderRadius: 6 } }, t(key));
+      const endpoint = (name, address) => React.createElement('div', { style: { overflowWrap: 'anywhere' } },
+        React.createElement('strong', null, t(name)), ': ', address.label ? React.createElement('bdi', null, address.label) : null,
+        address.label ? ' · ' : null, React.createElement('code', { dir: 'ltr', title: address.sessionId }, address.sessionId), ' · ',
+        address.deviceId === data.deviceId ? t('sessionHistoryLocal') : t('sessionHistoryDevice', { id: address.deviceId }));
+      const rows = data?.available && data.items.length ? React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+        ...data.items.map(item => {
+          const incoming = item.direction === 'in';
+          const status = item.status === 'queued' ? (incoming ? 'sessionHistoryInQueued' : 'sessionHistoryOutQueued')
+            : { accepted: 'sessionHistoryAccepted', failed: 'sessionHistoryFailed', uncertain: 'sessionHistoryUncertain' }[item.status];
+          return React.createElement('article', { key: item.seq, 'data-session-history-row': item.seq, 'data-session-history-direction': item.direction, style: cardStyle },
+            React.createElement('small', null, `${t(incoming ? 'directionIn' : 'directionOut')} · ${timestamp(item.createdAt)}`),
+            endpoint('sessionHistorySource', item.source), endpoint('sessionHistoryTarget', item.target),
+            React.createElement('small', { 'data-session-history-status': item.status }, t(status), item.errorCode ? ` (${item.errorCode})` : null),
+            React.createElement('pre', { dir: 'auto', style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: 0, fontFamily: 'inherit', unicodeBidi: 'plaintext' } }, item.text));
+        })) : null;
+      const title = t('sessionHistoryTitle'), error = view?.error;
+      const status = !enabled ? t('sessionHistoryDisconnected') : !view || view.loading ? t('dataLoading')
+        : !error && data?.available === false ? t('sessionHistoryUnavailable') : !error && data?.items.length === 0 ? t('sessionHistoryEmpty') : '';
+      return React.createElement('section', { 'aria-label': title, 'data-session-history': true, style: cardStyle },
+        React.createElement('strong', null, title), React.createElement('small', null, t('sessionHistoryRetention')),
+        React.createElement('small', null, t('sessionHistoryDelivery')),
+        button('sessionHistoryRefresh', () => load(), 'data-session-history-refresh'),
+        React.createElement('div', { role: 'status' }, status),
+        error ? React.createElement('small', { role: 'alert', 'data-session-history-error': error },
+          ['INVALID_INPUT', 'NOT_FOUND'].includes(error) ? t('sessionHistoryUnsupported') : error === 'SESSION_HISTORY_READ_FAILED'
+            ? t('sessionHistoryReadFailed') : t('dataError', { code: error })) : null,
+        data?.recordingError ? React.createElement('small', { role: 'status', 'data-session-history-recording-error': true }, t('sessionHistoryWriteFailed')) : null,
+        data?.limited ? React.createElement('small', { role: 'status', 'data-session-history-limited': true }, t('sessionHistoryLimited')) : null,
+        rows,
+        data?.hasMore ? button('sessionHistoryOlder', () => load(data.nextBeforeSeq), 'data-session-history-older') : null);
+    }
+
     const WORKSPACE_PANEL_ID = 'dualtransfer';
     const WORKSPACE_TABS = ['connection', 'diagnostics', 'project', 'history', 'policy', 'help'];
     function connectionEditContext(previous, snapshot) {
@@ -3548,6 +3751,14 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
       const [panel, setPanel] = React.useState(() => ({ scope: captured, connection, editLifecycle, epoch: 0, open: workspace, tab: startTab }));
       const panelOwned = panel.scope === captured && panel.connection === connection;
       const panelOpen = panelOwned && panel.open;
+      const historyContextRef = React.useRef(null);
+      // Session history belongs to the open History tab and browser scope, not the legacy pairing or binding.
+      if (!panelOpen || panel.tab !== 'history') historyContextRef.current = null;
+      else if (historyContextRef.current?.scope !== captured) historyContextRef.current = { scope: captured };
+      const historyContext = historyContextRef.current;
+      const currentSessionHistory = () => !!historyContext && historyContextRef.current === historyContext
+        && scope.current === captured && local && connection.isLoopback === true
+        && connection.state.getSnapshot() === 'connected' && safeLocalOrigin();
       const panelFrame = { scope: captured, connection, owner: businessOwner, epoch: panel.epoch, open: panelOpen, tab: panel.tab,
         pairingId: value?.peer?.pairingId || null, editLifecycle, endpointOwner, snapshot: value,
         statusObserved: currentObservation?.loading === false && !currentObservation.error };
@@ -3593,6 +3804,7 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         if (pending) { clearTimeout(pending.timeout); pending.abort.abort(); }
       }
       function changePanel(open, tab = 'connection') {
+        if (!open || tab !== 'history') historyContextRef.current = null;
         retirePanelRequest();
         importTicket.current += 1; connectInput.current = null; setConnectFormScope(null); setConnectPreview(null); setConnectAdvanced(false); closeEndpointUpdate(); retireInvitation(); setCopyNotice(null);
         setRecords(null); setPolicySnapshot(null); setExpanded(null); setPreview(null); setViewBusy(false); setViewError(''); setViewNotice(false);
@@ -4849,7 +5061,7 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
         viewBusy ? React.createElement('span', { 'data-agent-data-loading': true }, t('dataLoading')) : null,
         viewError ? React.createElement('span', { role: 'alert', 'data-agent-data-error': true }, t('dataError', { code: viewError })) : null,
         viewNotice ? React.createElement('span', { 'data-agent-data-returned': true }, viewNotice === 'cleared' ? t('historyCleared') : t('dataReturned')) : null);
-      const historyPage = card(t('tabHistory'), React.createElement('span', null, t('historySafety')),
+      const legacyHistoryPage = card(t('sessionHistoryLegacy'), React.createElement('span', null, t('historySafety')),
         React.createElement('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
           button(t('refresh'), () => loadHistory(), undefined, { 'data-agent-history-refresh': true }),
           button(t('historyClear'), clearHistory, !recordsAreCurrent(), { 'data-agent-history-clear': true })), viewFeedback,
@@ -4951,7 +5163,9 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
       } }, React.createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexShrink: 0 } },
         React.createElement('strong', { style: { fontSize: 14 } }, t('agentSettings')),
         button(t('refresh'), () => perform('status'), undefined, { 'data-agent-panel-refresh': true }),
-        React.createElement('button', { type: 'button', 'aria-label': t('panelClose'), 'data-agent-panel-close': true, onClick: () => { if (workspace) onBack?.(); else closePanel(panelFrame); } }, '×')),
+        React.createElement('button', { type: 'button', 'aria-label': t('panelClose'), 'data-agent-panel-close': true, onClick: () => {
+          if (workspace) { historyContextRef.current = null; onBack?.(); } else closePanel(panelFrame);
+        } }, '×')),
         !workspace ? React.createElement('nav', { 'data-agent-popover-workspace-links': true,
           'aria-label': /^zh(?:-|$)/u.test(locale || 'zh-CN') ? '侧栏详细管理' : 'Sidebar management',
           style: { display: 'flex', gap: 6, flexWrap: 'wrap', flexShrink: 0 } },
@@ -4962,13 +5176,18 @@ OWNER_NATIVE_GUARD_BUSY OWNER_NATIVE_GUARD_UNKNOWN OWNER_NATIVE_PARENT_UNKNOWN`.
             'data-agent-tab': id, onClick: () => { if (currentPanel(panelFrame, null, false)) choosePanel(id); },
             style: { flex: '1 1 auto', padding: '8px 10px', borderRadius: 7, fontWeight: panel.tab === id ? 600 : 400,
               border: '1px solid var(--border, #d1d5db)', background: panel.tab === id ? 'var(--muted, #eef2f6)' : 'transparent' } }, title))),
-        React.createElement('div', { key: `${sessionId}:${panel.epoch}`, role: 'tabpanel', 'aria-label': tabs.find(([id]) => id === panel.tab)?.[1], 'data-agent-tab-panel': panel.tab, style: { minHeight: 0, overflowY: 'auto', paddingInlineEnd: 2, flex: workspace ? '1 1 auto' : undefined } },
+        React.createElement('div', { key: panel.tab === 'history' ? `history-${sessionId}` : `${sessionId}:${panel.epoch}`, role: 'tabpanel', 'aria-label': tabs.find(([id]) => id === panel.tab)?.[1], 'data-agent-tab-panel': panel.tab, style: { minHeight: 0, overflowY: 'auto', paddingInlineEnd: 2, flex: workspace ? '1 1 auto' : undefined } },
           panel.tab === 'connection' ? connectionPage : panel.tab === 'diagnostics' ? diagnosticsPage : panel.tab === 'project' ? React.createElement(ProjectComponent, {
             key: `project-${sessionId}-${panel.epoch}`, connection, sessionId, locale, projectScope: captured, epoch: panel.epoch,
             isCurrent: () => currentPanel(panelFrame, 'project'), canStart: () => canBindHere() && currentPanel(panelFrame, 'project'),
             handoffOwner: businessOwner,
             canHandoff: () => panelLive.current?.owner === businessOwner && mutationReady('project') && !busy && !active.current && !panelRequest.current,
-          }) : panel.tab === 'history' ? historyPage : panel.tab === 'policy' ? policyPage : helpPage),
+          }) : panel.tab === 'history' ? React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+             React.createElement(SessionHistory, { connection, sessionId, context: historyContext, enabled: local,
+               isCurrent: currentSessionHistory, t, timestamp, cardStyle }),
+             React.createElement('div', { key: panel.epoch },
+               React.createElement('p', { style: { margin: '0 0 6px' } }, t('sessionHistoryLegacyClear')), legacyHistoryPage))
+             : panel.tab === 'policy' ? policyPage : helpPage),
         observationError ? React.createElement('span', { role: 'alert', 'data-agent-observation-error': true }, t('observationError', { code: observationError })) : null,
         error && !(error === 'AGENT_STOP_NOT_RESUMABLE' && observedLayers && value.phase === 'off')
           ? React.createElement('span', { role: 'alert' }, locale === 'zh-CN' && error === 'AGENT_STOP_NOT_RESUMABLE'

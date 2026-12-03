@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-dualtransfer",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "private": false,
   "description": "DualTransfer for macOS and Windows: route messages between registered sessions, manage paired connections, and coordinate Git projects. Includes interrupted shutdown recovery. UNLICENSED evaluation; Node.js 24+, Git 2.38+ for project operations.",
   "license": "UNLICENSED",
@@ -127,6 +127,7 @@
     "lib/agent-runtime-async.mjs",
     "lib/agent-runtime-ownership.mjs",
     "lib/agent-runtime-worker.mjs",
+    "lib/agent-session-history.mjs",
     "lib/agent-session-host.mjs",
     "lib/agent-session-router.mjs",
     "lib/agent-session-rpc.mjs",
