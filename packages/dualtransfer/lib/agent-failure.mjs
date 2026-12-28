@@ -2,7 +2,7 @@
 // can become a root cause, and a JSON lookalike cannot brand an RPC failure.
 const DETAILS = new WeakMap();
 export const FAILURE_ORIGINS = Object.freeze(['controller', 'ownership', 'provider', 'store', 'identity', 'peer', 'host', 'core']);
-export const FAILURE_STAGES = Object.freeze(['source-contract', 'profile-authority', 'ownership-open', 'product-owner',
+export const FAILURE_STAGES = Object.freeze(['source-contract', 'profile-authority', 'ownership-open', 'startup-recovery', 'product-owner',
   'provider-start', 'transport-start', 'store-open', 'identity-open', 'host-owner', 'host-bind', 'resolving-agent',
   'persisting-session', 'opening-core', 'registering-tools', 'initializing-reader', 'committing-binding', 'publishing-readiness',
   'startup-cleanup', 'controller-stop', 'host-dispose', 'host-retire', 'provider-drain', 'provider-stop', 'transport-stop',

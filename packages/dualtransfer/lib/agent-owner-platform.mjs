@@ -12,7 +12,7 @@ const windowsScript = path.join(here, 'native', 'owner-windows.ps1');
 const windowsExecutable = path.join(here, 'native', 'owner-windows.exe');
 const windowsProvenance = path.join(here, 'native', 'NATIVE-CONSOLE-BUILD-PROVENANCE.json');
 const MAX_ASSEMBLY_BYTES = 512 * 1024;
-const NATIVE_SOURCE_SHA256 = 'a5b4fd689a3dc9b70cbf403a13937bc2cc3571a1810c65243bb3f3a6dcdec872';
+const NATIVE_SOURCE_SHA256 = '7b4c73d0783cec9d247aea0bd68af348e415d62f8826c5bdb3b9610923374eb9';
 const PROTOCOL = 'dsh-owner-native-v1';
 const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_TRANSPORT = 12 * 1024 * 1024;
@@ -214,9 +214,18 @@ function windowsCommand() {
     env: { SystemRoot: 'C:\\Windows', WINDIR: 'C:\\Windows',
       PATH: 'C:\\Windows\\System32;C:\\Windows' } };
 }
+function windowsRuntimeRoot() {
+  // Match the runtime directory derived from the loaded Profile, never from a
+  // query path, a file's parent, or a caller-supplied compatibility flag.
+  const profile = getEnvironmentData('dsh-plugin-dualtransfer.profileDirectory');
+  if (typeof profile !== 'string' || !/^[A-Za-z]:[\\/]/.test(profile) || profile.includes('\0')) return undefined;
+  const directory = path.resolve(profile);
+  if (directory === path.parse(directory).root) return undefined;
+  return path.join(directory, 'agent-only-v1');
+}
 function requestWindows(request) {
   const { command, args, cwd, env, evidence } = windowsCommand();
-  const input = `${JSON.stringify({ ...request, ...evidence })}\n`;
+  const input = `${JSON.stringify({ ...request, ...evidence, runtimeRoot: windowsRuntimeRoot() })}\n`;
   if (Buffer.byteLength(input) > MAX_TRANSPORT) refuse('OWNER_NATIVE_LIMIT');
   const maxOutput = coreInspection(request) ? MAX_CORE_TRANSPORT : MAX_TRANSPORT;
   let child;
@@ -596,7 +605,7 @@ export function createDirectoryQuerySession(directories) {
       !directories.every(entry => object(entry) && typeof entry.path === 'string' &&
         entry.path.length <= 24_000 && !entry.path.includes('\0') && triple(entry.identity))) refuse('OWNER_NATIVE_INPUT');
   const { command, cwd, env, evidence } = windowsCommand();
-  const initialRequest = { operation: 'holdQueries', ...evidence,
+  const initialRequest = { operation: 'holdQueries', ...evidence, runtimeRoot: windowsRuntimeRoot(),
     directories: directories.map(entry => ({ path: entry.path, identity: {
       dev: entry.identity.dev, ino: entry.identity.ino, birth: entry.identity.birth,
     } })) };
@@ -723,7 +732,7 @@ export async function acquireKernelGuard(options) {
 
 function keepWindows(request) {
   const { command, args, cwd, env, evidence } = windowsCommand();
-  const input = `${JSON.stringify({ ...request, ...evidence })}\n`;
+  const input = `${JSON.stringify({ ...request, ...evidence, runtimeRoot: windowsRuntimeRoot() })}\n`;
   if (Buffer.byteLength(input) > MAX_TRANSPORT) refuse('OWNER_NATIVE_LIMIT');
   return new Promise((resolve, reject) => {
     let child;

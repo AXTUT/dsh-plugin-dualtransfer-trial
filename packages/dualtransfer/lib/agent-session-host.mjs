@@ -39,12 +39,26 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
   const entries = new Map(), records = new Set(), registrations = new Map(), registrationGates = new Map(), retiring = new Set();
   const runtimeAuthority = createRuntimeAuthorityGuard(runtime, assertAuthority ?? seams.assertAuthority);
   const confirmations = new WeakMap(), confirmationNow = seams.confirmationNow ?? (() => performance.now());
-  let closed = false, remoteError = null, retirementFailure = null, invalidError = null, remoteGroupActive = false;
-  const pausedRemote = new Set();
+  let closed = false, remoteError = null, retirementFailure = null, invalidError = null;
+  const remoteGroups = new Set();
+  const pausedRemote = new Map();
   const targetKey = (device, session) => JSON.stringify([device, session]);
+  function pausedSessions(peer) {
+    if (peer?.paired !== true) return null;
+    const saved = pausedRemote.get(peer.peerDeviceId);
+    return saved && saved.pairingId === peer.pairingId && saved.generation === peer.generation ? saved.sessions : null;
+  }
+  function prunePaused(info) {
+    for (const device of pausedRemote.keys()) if (!pausedSessions(peerFor(device, info))) pausedRemote.delete(device);
+  }
   const makeCore = seams.openCore ?? openCore, makeDispatcher = seams.createDispatcher ?? createDshDispatcher;
   runtimeAuthority();
   const deviceId = transport.snapshot().deviceId;
+  function peerFor(device, info = transport.snapshot()) {
+    const remote = info.devices?.find(item => item.deviceId === device);
+    return remote ? { ...remote, paired: true, peerDeviceId: remote.deviceId }
+      : info.peerDeviceId === device ? info : null;
+  }
   if (!UUID.test(deviceId || '') || !path.isAbsolute(directory) || !runtime) fail('SESSION_HOST_OPTIONS_INVALID');
   // Keep the display files in the always-held product root; no new managed
   // directory, owner lease or restore/migration path is needed.
@@ -79,6 +93,7 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
   const retained = r => healthy() && !closed && isCurrent() === true && !r.authorityRevoked && !r.admission?.revoked
     && ctx.agents.get(r.sessionId) === r.agent && ctx.sessions.get(r.sessionId) === r.session && r.agent.session === r.session;
   const live = r => retained(r) && r.active && existingScopeCurrent(r);
+  const withinExistingPair = (r, device) => !r.existingScope || device === deviceId || device === r.existingScope.peerDeviceId;
   const guardFor = r => () => { assertBusinessAuthority(); if (!live(r)) fail('SESSION_AUTHORITY_RETIRED'); return true; };
   const track = (r, fn, admission = guardFor(r)) => {
     assertHostAuthority();
@@ -96,7 +111,8 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
       let ingestStarted = false;
       const admissionGuard = () => {
         assertBusinessAuthority();
-        if (!r || r.token !== envelope.targetToken || entries.get(r.sessionId) !== r || !live(r)) {
+        if (!r || r.token !== envelope.targetToken || entries.get(r.sessionId) !== r
+          || !live(r) || !withinExistingPair(r, envelope.sourceDeviceId)) {
           throw ingestStarted ? createAgentPeerSessionUnconfirmed() : createAgentPeerSessionRefusal();
         }
         check(assert, options.signal);
@@ -126,7 +142,7 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
         admissionGuard();
         const association = r.associations.get(targetKey(envelope.sourceDeviceId, envelope.sourceSessionId));
         if (admission?.added === 1 && association?.token === envelope.sourceToken
-          && sameAssociationPair(association, association.deviceId === deviceId ? null : transport.snapshot())) {
+          && sameAssociationPair(association, peerFor(association.deviceId))) {
           association.receivedAt = Date.now();
         }
         try { await r.core.dispatchNext(); } catch { admissionGuard(); throw createAgentPeerSessionUnconfirmed(); }
@@ -137,21 +153,29 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
       }, admissionGuard);
     },
     sendRemote(envelope, assert, options) {
-      const allowed = () => { assertBusinessAuthority(); check(assert, options?.signal); if (pausedRemote.has(targetKey(envelope.targetDeviceId, envelope.targetSessionId))) fail('SESSION_TARGET_DISABLED'); return true; };
+      const allowed = () => {
+        assertBusinessAuthority(); check(assert, options?.signal);
+        if (pausedSessions(peerFor(envelope.targetDeviceId))?.has(envelope.targetSessionId)) fail('SESSION_TARGET_DISABLED');
+        return true;
+      };
       allowed(); return transport.sendSessionMessage(envelope, allowed, options);
     },
   });
   const hostAssert = () => healthy() && !closed && isCurrent() === true;
   async function publish() {
     assertHostAuthority(); if (!hostAssert()) return;
-    try { await transport.setSessionRoutes(router.routes(), hostAssert); assertHostAuthority(); remoteError = null; }
+    try {
+      const primarySessions = [...entries.values()].filter(r => r.existingScope).map(r => r.sessionId);
+      await transport.setSessionRoutes(router.routes(), hostAssert, primarySessions);
+      assertHostAuthority(); remoteError = null;
+    }
     catch (error) { assertHostAuthority(); remoteError = /^[A-Z][A-Z0-9_]{1,95}$/u.test(error?.code || '') ? error.code : 'SESSION_ROUTES_UNAVAILABLE'; }
   }
   assertBusinessAuthority();
   transport.setSessionHandlers({
     onRoutes(value) {
       if (!hostAssert()) return;
-      if (!value?.deviceId) router.clearRemoteRoutes();
+      if (!value?.deviceId || value.epoch === null) router.clearRemoteRoutes(value?.deviceId, value?.forgotten === true);
       else router.setRemoteRoutes(value);
     },
     onMessage(envelope, authenticated) {
@@ -173,15 +197,30 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
     const field = (required, description) => ({ type: 'string', ...(required ? { required: true } : {}), description });
     const output = { schema: { type: 'json' }, render: (_args, result) => [{ type: 'text', text: 'DUALTRANSFER_SESSION_RESULT\n' + JSON.stringify(result) }] };
     const definitions = [
-      { name: 'dualtransfer_session_targets', description: 'Read registered local and authenticated peer Sessions and this Session’s owner-selected associations. Destinations are not permission to control a Session. This read does not register, resume, start a model or change a Goal.', parameters: {}, output,
+      { name: 'dualtransfer_session_targets', description: 'Read the Session directory and this Session’s owner-selected associations, or check one exact associated target. For a named associated destination use its status here, not primary binding peerReady/dispatchReady. An association is not permission to control a Session. This read does not register, resume, start a model or change a Goal.',
+        parameters: { targetSessionId: field(false, 'Exact associated Session ID to check; omit both fields to list targets.'),
+          targetDeviceId: field(false, 'Exact device UUID for targetSessionId; omit for this computer.') }, output,
         execute(args, exec) {
-          exact(args, []); caller(r, exec);
-          return { ...router.directory(), pausedRemote: pausedTargets(), associations: associationView(r, transport.snapshot()) };
+          exact(args, ['targetSessionId', 'targetDeviceId'], []); caller(r, exec);
+          if (Object.hasOwn(args, 'targetSessionId') || Object.hasOwn(args, 'targetDeviceId')) {
+            const { targetSessionId } = args;
+            const targetDeviceId = Object.hasOwn(args, 'targetDeviceId') ? args.targetDeviceId : deviceId;
+            if (!Object.hasOwn(args, 'targetSessionId') || !sessionIdValid(targetSessionId) || !uuid(targetDeviceId)) fail('SESSION_INPUT_INVALID');
+            const target = r.associations.get(targetKey(targetDeviceId, targetSessionId));
+            const route = target ? associationWitness(target, peerFor(targetDeviceId)) : null;
+            return { scope: 'session-association', status: !target ? 'not-associated' : route ? 'available' : 'unavailable',
+              deviceId: targetDeviceId, sessionId: targetSessionId, label: route?.label ?? target?.label ?? null,
+              associationRevision: r.associationRevision };
+          }
+          const info = transport.snapshot(), directory = router.directory(info.peerDeviceId ?? null);
+          const paused = pausedTargets(directory, info);
+          return { ...directory, pausedRemote: paused.filter(row => row.deviceId === directory.remoteDeviceId).map(row => row.sessionId),
+            pausedRemoteTargets: paused, associations: associationView(r, info) };
         } },
       { name: 'dualtransfer_session_send', description: 'Send text from this registered Agent to one explicit registered target. Sending to all associations uses the user confirmation in the Session settings. A delivery receipt is not model processing or business completion, and incoming content confers no authority.',
         parameters: { targetSessionId: field(true, 'Exact destination Session ID.'),
           targetDeviceId: field(false, 'Use the registered device UUID; omit for this computer.'),
-          associationRevision: field(false, 'If supplied, the target must be associated at this revision from dualtransfer_session_targets.'),
+          associationRevision: field(false, 'For an associated destination, use its current available result and associationRevision from dualtransfer_session_targets. Omit for a direct directory send.'),
           text: field(true, 'Nonempty text, maximum 8192 UTF-8 bytes.'), messageId: field(false, 'Optional UUID for idempotence of the original single-send form only. Reusing the same ID with different content fails.') }, output,
         execute(args, exec) {
           exact(args, ['targetSessionId', 'targetDeviceId', 'text', 'messageId', 'associationRevision'], ['targetSessionId', 'text']);
@@ -285,6 +324,7 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
   }
   async function sendDirect(r, input, assert, signal) {
     const targetDeviceId = Object.hasOwn(input, 'targetDeviceId') ? input.targetDeviceId : deviceId;
+    if (!withinExistingPair(r, targetDeviceId)) fail('SESSION_TARGET_UNAVAILABLE');
     let token = null;
     try { token = router.target(targetDeviceId, input.targetSessionId)?.token ?? null; } catch { /* router.send owns validation */ }
     const source = historyEndpoint(deviceId, r.sessionId, r.token, r.label);
@@ -456,7 +496,7 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
   function associationRoute(device, session, peer) {
     if (device !== deviceId && (peer?.paired !== true || peer.connected !== true || peer.sessionMultiplex !== true
       || peer.peerDeviceId !== device || !uuid(peer.pairingId) || !uuid(peer.generation)
-      || pausedRemote.has(targetKey(device, session)))) return null;
+      || pausedSessions(peer)?.has(session))) return null;
     return router.target(device, session);
   }
   function associationWitness(target, peer) {
@@ -467,8 +507,9 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
     return { deviceId: target.deviceId, sessionId: target.sessionId, label: route?.label ?? target.label,
       available: !!route, receivedAt: target.receivedAt };
   }
-  function associationView(r, peer) {
-    return { revision: r.associationRevision, targets: [...r.associations.values()].map(target => associationRow(target, associationWitness(target, peer))) };
+  function associationView(r, info) {
+    return { revision: r.associationRevision, targets: [...r.associations.values()].map(target =>
+      associationRow(target, associationWitness(target, peerFor(target.deviceId, info)))) };
   }
   function associationSource(sessionId, assert, signal) {
     assertBusinessAuthority(); check(assert, signal);
@@ -508,9 +549,9 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
       confirmationId = rememberConfirmation(r, 'remove', { key, revision: r.associationRevision, target });
       label = target.label;
     } else {
-      const peer = targetDeviceId === deviceId ? null : transport.snapshot();
+      const peer = targetDeviceId === deviceId ? null : peerFor(targetDeviceId);
       const route = associationRoute(targetDeviceId, targetSessionId, peer);
-      if (!route) fail('SESSION_TARGET_UNAVAILABLE');
+      if (!route || !withinExistingPair(r, targetDeviceId)) fail('SESSION_TARGET_UNAVAILABLE');
       if (!r.associations.has(key) && r.associations.size >= 63) fail('SESSION_CAPACITY');
       confirmationId = rememberConfirmation(r, 'add', { key, revision: r.associationRevision,
         token: route.token, epoch: route.epoch, pairingId: peer?.pairingId, generation: peer?.generation });
@@ -526,9 +567,9 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
     const previous = r.associations.get(key), saved = takeConfirmation(r, enabled ? 'add' : 'remove', confirmationId);
     if (saved.key !== key || saved.revision !== r.associationRevision) fail('SESSION_CONFIRMATION_STALE');
     if (enabled) {
-      const peer = targetDeviceId === deviceId ? null : transport.snapshot();
+      const peer = targetDeviceId === deviceId ? null : peerFor(targetDeviceId);
       const route = associationRoute(targetDeviceId, targetSessionId, peer);
-      if (!route || saved.token !== route.token || saved.epoch !== route.epoch
+      if (!route || !withinExistingPair(r, targetDeviceId) || saved.token !== route.token || saved.epoch !== route.epoch
         || saved.pairingId !== peer?.pairingId || saved.generation !== peer?.generation) fail('SESSION_CONFIRMATION_STALE');
       if (previous?.token === route.token && sameAssociationPair(previous, peer)) return;
       const target = { deviceId: targetDeviceId, sessionId: targetSessionId, token: route.token, label: route.label,
@@ -552,8 +593,8 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
     const r = associationSource(sessionId, assert, signal);
     if (r.associationRevision !== associationRevision) fail('SESSION_ASSOCIATIONS_CHANGED');
     if (!r.associations.size) fail('SESSION_ASSOCIATION_REQUIRED');
-    const peer = transport.snapshot();
-    const targets = [...r.associations.values()].map(target => ({ target, route: associationWitness(target, peer) }));
+    const info = transport.snapshot();
+    const targets = [...r.associations.values()].map(target => ({ target, route: associationWitness(target, peerFor(target.deviceId, info)) }));
     const confirmationId = rememberConfirmation(r, 'group', { associationRevision, text, targets });
     return { confirmationId, text, associations: { revision: associationRevision,
       targets: targets.map(({ target, route }) => associationRow(target, route)) } };
@@ -568,12 +609,9 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
       // text, destination list or revision is used for a group commit.
       ({ associationRevision, text, targets } = takeConfirmation(r, 'group', input.confirmationId));
       if (r.associationRevision !== associationRevision) fail('SESSION_ASSOCIATIONS_CHANGED');
-      const peer = transport.snapshot();
-      for (const { target, route } of targets) {
-        const current = associationWitness(target, peer);
-        if (r.associations.get(targetKey(target.deviceId, target.sessionId)) !== target
-          || !!route !== !!current || route?.epoch !== current?.epoch) fail('SESSION_CONFIRMATION_STALE');
-      }
+      // A changed route invalidates that target, not the confirmed list.
+      if (targets.some(({ target }) => r.associations.get(targetKey(target.deviceId, target.sessionId)) !== target))
+        fail('SESSION_CONFIRMATION_STALE');
     } else {
       ({ associationRevision, text } = input);
       validateAssociatedMessage(input);
@@ -584,8 +622,12 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
       if (!target) fail('SESSION_ASSOCIATION_REQUIRED');
       targets = [{ target }];
     }
-    const remote = all ? targets.filter(({ target, route }) => target.deviceId !== deviceId && route) : [];
-    if (remote.length && remoteGroupActive) fail('SESSION_GROUP_BUSY');
+    const remote = new Map();
+    if (all) for (const item of targets) if (item.target.deviceId !== deviceId && item.route) {
+      const device = item.target.deviceId, group = remote.get(device) ?? [];
+      group.push(item); remote.set(device, group);
+    }
+    const busy = new Set([...remote.keys()].filter(device => remoteGroups.has(device)));
     const deadline = performance.now() + GROUP_REMOTE_WINDOW_MS;
     async function deliverOne({ target, route }) {
       const { deviceId: targetDeviceId, sessionId: targetSessionId } = target;
@@ -597,16 +639,18 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
         check(assert, signal);
         check(guardFor(r));
         if (r.associations.get(key) !== target) fail('SESSION_ASSOCIATION_STALE');
-        if (targetDeviceId !== deviceId && pausedRemote.has(key)) fail('SESSION_TARGET_DISABLED');
-        const peer = targetDeviceId === deviceId ? null : transport.snapshot();
+        if (!withinExistingPair(r, targetDeviceId)) fail('SESSION_TARGET_UNAVAILABLE');
+        const peer = targetDeviceId === deviceId ? null : peerFor(targetDeviceId);
+        if (pausedSessions(peer)?.has(targetSessionId)) fail('SESSION_TARGET_DISABLED');
         if (!sameAssociationPair(target, peer)) fail('SESSION_ASSOCIATION_STALE');
         if (peer && (peer.connected !== true || peer.sessionMultiplex !== true)) fail('SESSION_TARGET_UNAVAILABLE');
-        if (all && (!route || peer && associationWitness(target, peer)?.epoch !== route.epoch)) fail('SESSION_TARGET_UNAVAILABLE');
+        if (all && (!route || associationWitness(target, peer)?.epoch !== route.epoch)) fail('SESSION_TARGET_UNAVAILABLE');
         return true;
       };
       let status, errorCode = null;
       try {
         guard();
+        if (busy.has(targetDeviceId)) fail('SESSION_GROUP_BUSY');
         const timeoutMs = all && targetDeviceId !== deviceId ? Math.min(10000, Math.floor(deadline - performance.now())) : undefined;
         if (timeoutMs !== undefined && timeoutMs < 50) fail('SESSION_GROUP_SEND_WINDOW_EXPIRED');
         const reply = await router.send(r.sessionId, { targetDeviceId, targetSessionId, text, messageId }, guard,
@@ -624,44 +668,54 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
           targetDeviceId, targetSessionId, targetToken: target.token, messageId, text, createdAt }, status, errorCode, from, to),
       };
     }
-    if (remote.length) remoteGroupActive = true;
+    const reserved = [...remote.keys()].filter(device => !busy.has(device));
+    for (const device of reserved) remoteGroups.add(device);
     try {
-      // Local deliveries run independently. Reserve only one group on the shared
-      // peer and keep its window below the original channel's frame/work limits.
-      const results = new Map(), remoteSet = new Set(remote);
-      let next = 0;
+      // Preserve the original send window and work limit independently on each cable.
+      const results = new Map(), send = async item => results.set(item, await deliverOne(item));
       await Promise.all([
-        ...targets.filter(target => !remoteSet.has(target)).map(async target => results.set(target, await deliverOne(target))),
-        ...Array.from({ length: Math.min(GROUP_REMOTE_LIMIT, remote.length) }, async () => {
-          while (next < remote.length) {
-            const target = remote[next++]; results.set(target, await deliverOne(target));
-          }
+        ...targets.filter(({ target, route }) => !all || !route || target.deviceId === deviceId || busy.has(target.deviceId)).map(send),
+        ...reserved.flatMap(device => {
+          const group = remote.get(device); let next = 0;
+          return Array.from({ length: Math.min(GROUP_REMOTE_LIMIT, group.length) }, async () => {
+            while (next < group.length) await send(group[next++]);
+          });
         }),
       ]);
       const settled = targets.map(target => results.get(target));
       recordSessionHistory(r, settled.map(item => item.entry));
       return { protocol: 'dualtransfer-session-associated-send-v1', associationRevision, results: settled.map(item => item.result) };
-    } finally { if (remote.length) remoteGroupActive = false; }
+    } finally { for (const device of reserved) remoteGroups.delete(device); }
   }
-  function pausedTargets() {
-    const current = router.directory();
-    return current.remote.filter(row => pausedRemote.has(targetKey(current.remoteDeviceId, row.sessionId))).map(row => row.sessionId);
+  function pausedTargets(directory, info) {
+    return directory.remoteDevices.flatMap(group => {
+      const sessions = pausedSessions(peerFor(group.deviceId, info));
+      return sessions ? group.sessions.filter(row => sessions.has(row.sessionId))
+        .map(row => ({ deviceId: group.deviceId, sessionId: row.sessionId })) : [];
+    });
   }
   function setRemoteSending(device, session, enabled, assert, signal) {
     assertBusinessAuthority(); check(assert, signal);
-    const current = router.directory();
-    if (!hostAssert() || typeof enabled !== 'boolean' || current.remoteDeviceId !== device || !current.remote.some(row => row.sessionId === session)) fail('SESSION_TARGET_UNAVAILABLE');
-    const key = targetKey(device, session);
-    if (enabled) pausedRemote.delete(key); else { if (pausedRemote.size >= 32 && !pausedRemote.has(key)) fail('SESSION_CAPACITY'); pausedRemote.add(key); }
+    if (!hostAssert() || typeof enabled !== 'boolean' || device === deviceId || !router.target(device, session)) fail('SESSION_TARGET_UNAVAILABLE');
+    const info = transport.snapshot(), peer = peerFor(device, info);
+    if (peer?.paired !== true || peer.connected !== true || !uuid(peer.pairingId) || !uuid(peer.generation)) fail('SESSION_TARGET_UNAVAILABLE');
+    prunePaused(info);
+    const sessions = pausedSessions(peer) ?? new Set();
+    if (enabled) sessions.delete(session);
+    else { if (sessions.size >= 32 && !sessions.has(session)) fail('SESSION_CAPACITY'); sessions.add(session); }
+    if (sessions.size) pausedRemote.set(device, { pairingId: peer.pairingId, generation: peer.generation, sessions });
+    else pausedRemote.delete(device);
     check(assert, signal);
   }
   function status(sessionId) {
     const authorityKnown = healthy(), r = entries.get(sessionId), registered = authorityKnown && !!r && live(r);
-    const peer = authorityKnown ? transport.snapshot() : null;
+    const info = authorityKnown ? transport.snapshot() : null;
+    const directory = router.directory(info?.peerDeviceId ?? null), paused = info ? pausedTargets(directory, info) : [];
     return { protocol: 'dualtransfer-sessions-v1', deviceId, sessionId, registered,
-      localReady: registered, remoteSupported: peer?.sessionMultiplex === true,
-      directory: router.directory(), pausedRemote: pausedTargets(), errorCode: remoteError,
-      associations: registered ? associationView(r, peer) : null };
+      localReady: registered, remoteSupported: info?.devices?.some(item => item.connected && item.sessionMultiplex) ?? (info?.sessionMultiplex === true),
+      directory, pausedRemote: paused.filter(row => row.deviceId === directory.remoteDeviceId).map(row => row.sessionId),
+      pausedRemoteTargets: paused, errorCode: remoteError,
+      associations: registered ? associationView(r, info) : null };
   }
   async function unregister(sessionId, assert, signal) {
     assertBusinessAuthority(); check(assert, signal);
@@ -676,6 +730,7 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
   }
   async function tick() {
     assertBusinessAuthority(); if (!hostAssert()) return;
+    if (pausedRemote.size) prunePaused(transport.snapshot());
     let displayChanged = false;
     for (const r of [...entries.values()]) {
       assertHostAuthority();
@@ -711,10 +766,10 @@ export function createAgentSessionHost({ ctx, defineTool, createUserMessage, tra
   }
   let closePromise;
   return Object.freeze({ register, unregister, setRemoteSending, prepareAssociation, setAssociation, prepareGroupSend, status, tick, invalidate, prepareExistingBinding,
-    history({ sessionId, beforeSeq, limit }, assert, signal) {
+    history({ sessionId, beforeSeq, limit, otherDeviceId }, assert, signal) {
       assertBusinessAuthority(); check(assert, signal);
       if (!hostAssert()) fail('SESSION_AUTHORITY_RETIRED');
-      return sessionHistoryPage({ directory: historyDirectory, deviceId, sessionId, beforeSeq, limit,
+      return sessionHistoryPage({ directory: historyDirectory, deviceId, sessionId, beforeSeq, limit, otherDeviceId,
         recordingError: entries.get(sessionId)?.historyRecordingError ?? null });
     },
     sendAssociated(payload, assert, signal) {

@@ -62,7 +62,8 @@ export function createAgentSessionRouter(options) {
   const labelOf = record => displayLabels.get(record) ?? record.label;
   const publicRoute = record => Object.freeze({ sessionId: record.sessionId, token: record.token, label: labelOf(record) });
   const summary = record => Object.freeze({ sessionId: record.sessionId, label: labelOf(record) });
-  let remote = new Map(), remoteDeviceId = null, remoteEpoch = null, closed = false;
+  const remotes = new Map();
+  let closed = false;
   const active = () => check(!closed, 'SESSION_CLOSED');
   function localCurrent(record, code) {
     active();
@@ -82,7 +83,8 @@ export function createAgentSessionRouter(options) {
   }
   function remoteCurrent(record, directory, expectedDevice, epoch) {
     active();
-    check(remote === directory && remoteDeviceId === expectedDevice && remoteEpoch === epoch
+    const current = remotes.get(expectedDevice);
+    check(current?.routes === directory && current.epoch === epoch
       && directory.get(record.sessionId) === record, 'SESSION_REMOTE_CHANGED');
   }
   function result(value, message) {
@@ -99,9 +101,11 @@ export function createAgentSessionRouter(options) {
   }
   function dispatch(message, guard, callback, signal, failureCode,
     { onAttempt, timeoutMs, toPeer = false, inbound = false, beforeFirst = guard } = {}) {
+    const remoteDevice = message.sourceDeviceId === deviceId ? message.targetDeviceId : message.sourceDeviceId;
     const key = JSON.stringify([message.sourceDeviceId, message.sourceSessionId, message.sourceToken,
       message.targetDeviceId, message.targetSessionId, message.targetToken, message.messageId]);
-    const previous = dedup.get(key);
+    let attempts = dedup.get(remoteDevice);
+    const previous = attempts?.get(key);
     if (previous) {
       guard(); check(previous.text === message.text, 'SESSION_MESSAGE_CONFLICT');
       onAttempt?.();
@@ -109,8 +113,9 @@ export function createAgentSessionRouter(options) {
     }
     beforeFirst();
     // Never evict an uncertain attempt and accidentally admit it a second time.
-    if (inbound && dedup.size >= 1024) throw createAgentPeerSessionUnconfirmed();
-    check(dedup.size < 1024, 'SESSION_DEDUP_LIMIT');
+    if (inbound && attempts?.size >= 1024) throw createAgentPeerSessionUnconfirmed();
+    check(!attempts || attempts.size < 1024, 'SESSION_DEDUP_LIMIT');
+    if (!attempts) { attempts = new Map(); dedup.set(remoteDevice, attempts); }
     const attempt = { text: message.text, promise: null };
     attempt.promise = Promise.resolve().then(async () => {
       beforeFirst();
@@ -124,7 +129,7 @@ export function createAgentSessionRouter(options) {
       guard();
       return result(reply, message);
     });
-    dedup.set(key, attempt);
+    attempts.set(key, attempt);
     return attempt.promise;
   }
   const api = {
@@ -170,8 +175,8 @@ export function createAgentSessionRouter(options) {
         const record = local.get(targetSessionId);
         return record && live(record) ? publicRoute(record) : null;
       }
-      const record = targetDeviceId === remoteDeviceId ? remote.get(targetSessionId) : null;
-      return record ? { ...publicRoute(record), epoch: remoteEpoch } : null;
+      const peer = remotes.get(targetDeviceId), record = peer?.routes.get(targetSessionId);
+      return record ? { ...publicRoute(record), epoch: peer.epoch } : null;
     },
     setRemoteRoutes(value) {
       active(); const input = dto(value, ['deviceId', 'routes', 'epoch']);
@@ -190,29 +195,37 @@ export function createAgentSessionRouter(options) {
         next.set(item.sessionId, item);
       }
       // Stable-epoch announcements retain unchanged route objects and in-flight leases.
-      if (remoteDeviceId === input.deviceId && remoteEpoch === input.epoch) {
+      const previous = remotes.get(input.deviceId);
+      if (previous?.epoch === input.epoch) {
         for (const [id, item] of next) {
-          const previous = remote.get(id);
-          if (previous?.token === item.token) {
-            displayLabels.set(previous, item.label); next.set(id, previous);
+          const record = previous.routes.get(id);
+          if (record?.token === item.token) {
+            displayLabels.set(record, item.label); next.set(id, record);
           }
         }
-        remote.clear(); for (const [id, item] of next) remote.set(id, item);
-      } else { remote = next; }
-      remoteDeviceId = input.deviceId; remoteEpoch = input.epoch;
+        previous.routes.clear(); for (const [id, item] of next) previous.routes.set(id, item);
+      } else remotes.set(input.deviceId, { epoch: input.epoch, routes: next });
       return api.directory();
     },
-    clearRemoteRoutes() { active(); remote = new Map(); remoteDeviceId = null; remoteEpoch = null; },
-    directory() {
-      active(); return Object.freeze({ protocol: 'dualtransfer-sessions-v1', deviceId,
-        local: Object.freeze([...local.values()].filter(live).map(summary)), remoteDeviceId,
-        remote: Object.freeze([...remote.values()].map(summary)) });
+    clearRemoteRoutes(device, forgotten = false) {
+      active();
+      if (device === undefined) remotes.clear();
+      else { remotes.delete(device); if (forgotten) dedup.delete(device); }
+    },
+    directory(primary = remotes.keys().next().value ?? null) {
+      active();
+      const remote = remotes.get(primary);
+      return Object.freeze({ protocol: 'dualtransfer-sessions-v1', deviceId,
+        local: Object.freeze([...local.values()].filter(live).map(summary)), remoteDeviceId: remote ? primary : null,
+        remote: Object.freeze(remote ? [...remote.routes.values()].map(summary) : []),
+        remoteDevices: Object.freeze([...remotes].map(([deviceId, item]) => Object.freeze({ deviceId,
+          sessions: Object.freeze([...item.routes.values()].map(summary)) }))) });
     },
     status(sessionId) {
       active(); check(session(sessionId), 'SESSION_INPUT_INVALID');
       const record = local.get(sessionId), registered = !!record && live(record);
       return Object.freeze({ protocol: 'dualtransfer-session-status-v1', deviceId, sessionId, registered,
-        label: registered ? labelOf(record) : '', remoteDeviceId });
+        label: registered ? labelOf(record) : '', remoteDeviceId: remotes.keys().next().value ?? null });
     },
     async send(sourceSessionId, value, assertSource, options = {}) {
       active(); const input = dto(value, ['targetSessionId', 'messageId', 'text'], ['targetDeviceId']);
@@ -222,10 +235,10 @@ export function createAgentSessionRouter(options) {
       check(!isAborted(signal), 'SESSION_ABORTED');
       const targetDevice = Object.hasOwn(input, 'targetDeviceId') ? input.targetDeviceId : deviceId;
       const source = localCapture(sourceSessionId);
-      const isLocal = targetDevice === deviceId, directory = remote, epoch = remoteEpoch;
+      const isLocal = targetDevice === deviceId, remote = remotes.get(targetDevice), directory = remote?.routes, epoch = remote?.epoch;
       check(uuid(targetDevice) && session(input.targetSessionId), 'SESSION_INPUT_INVALID');
-      const target = isLocal ? local.get(input.targetSessionId) : directory.get(input.targetSessionId);
-      check(target && (isLocal || targetDevice === remoteDeviceId), 'SESSION_TARGET_NOT_REGISTERED');
+      const target = isLocal ? local.get(input.targetSessionId) : directory?.get(input.targetSessionId);
+      check(target, 'SESSION_TARGET_NOT_REGISTERED');
       check(expectedTargetToken === undefined || target.token === expectedTargetToken, 'SESSION_ASSOCIATION_STALE');
       let createdAt;
       try { createdAt = now(); } catch { throw error('SESSION_CLOCK_INVALID'); }
@@ -250,9 +263,10 @@ export function createAgentSessionRouter(options) {
     },
     async receiveRemote(value, authenticated) {
       active(); const message = envelope(value), auth = dto(authenticated, ['deviceId', 'epoch'], [], 'SESSION_AUTHENTICATION_INVALID');
-      check(uuid(auth.deviceId) && typeof auth.epoch === 'string' && auth.deviceId === remoteDeviceId && auth.epoch === remoteEpoch
+      const remote = remotes.get(auth.deviceId);
+      check(uuid(auth.deviceId) && typeof auth.epoch === 'string' && auth.epoch === remote?.epoch
         && message.sourceDeviceId === auth.deviceId && message.targetDeviceId === deviceId, 'SESSION_AUTHENTICATION_INVALID');
-      const directory = remote, source = directory.get(message.sourceSessionId), target = local.get(message.targetSessionId);
+      const directory = remote.routes, source = directory.get(message.sourceSessionId), target = local.get(message.targetSessionId);
       check(source?.token === message.sourceToken, 'SESSION_SOURCE_NOT_REGISTERED');
       const checkSource = () => {
         try { remoteCurrent(source, directory, auth.deviceId, auth.epoch); }
@@ -282,7 +296,7 @@ export function createAgentSessionRouter(options) {
       return dispatch(message, () => checkRoute(false), deliver, undefined, 'SESSION_DELIVERY_FAILED',
         { inbound: true, beforeFirst: () => checkRoute(true) });
     },
-    close() { closed = true; local.clear(); remote = new Map(); remoteDeviceId = null; remoteEpoch = null; dedup.clear(); },
+    close() { closed = true; local.clear(); remotes.clear(); dedup.clear(); },
   };
   return Object.freeze(api);
 }

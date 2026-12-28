@@ -1,8 +1,8 @@
 # BUILD SOURCE CONTAINER ONLY. Never execute this file at runtime.
 # Native and ConsoleHost here-strings compile together into one net48/x64 EXE.
-# .NET Framework 4.8+, x64 Windows 11 build 22621+, local fixed NTFS only.
-# No PowerShell runtime, execution-policy bypass, compiler, or DLL fallback.
-# Native block is build-pinned; class 90/109 NT ABI uncertainty must refuse.
+# .NET Framework 4.8+, x64 Windows 10 22H2 (19045) or Windows 11 build 22621+.
+# Local fixed NTFS only. No PowerShell runtime, compiler, or DLL fallback.
+# Native block is build-pinned; unknown boot, process or namespace evidence must refuse.
 # No Windows runtime acceptance is claimed by this source container.
 
 $nativeSource = @'
@@ -100,6 +100,13 @@ namespace DSHOwnerNative {
    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=260)] public string ExeFile;
   }
   [StructLayout(LayoutKind.Sequential)] internal struct FT { public uint Low; public uint High; }
+ [StructLayout(LayoutKind.Sequential)] internal struct ClientId {
+  public IntPtr Process, Thread;
+ }
+ [StructLayout(LayoutKind.Sequential)] internal struct BnoIsolationInfo {
+  public IntPtr Prefix;
+  public byte Enabled;
+ }
  [StructLayout(LayoutKind.Sequential)] internal struct BasicInfo {
   public long CreationTime, LastAccessTime, LastWriteTime, ChangeTime;
   public uint Attributes;
@@ -150,6 +157,18 @@ namespace DSHOwnerNative {
   internal static extern bool OpenProcessToken(SafeFileHandle process, uint access, out SafeFileHandle token);
   [DllImport("advapi32.dll", SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
   internal static extern bool GetTokenInformation(SafeFileHandle token, int informationClass, out uint value, uint length, out uint returned);
+  [DllImport("advapi32.dll", EntryPoint="GetTokenInformation", SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
+  internal static extern bool GetTokenBnoIsolation(SafeFileHandle token, int informationClass, out BnoIsolationInfo value, uint length, out uint returned);
+  [DllImport("advapi32.dll", SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
+  internal static extern bool OpenThreadToken(IntPtr thread, uint access, [MarshalAs(UnmanagedType.Bool)] bool openAsSelf, out SafeFileHandle token);
+  [DllImport("kernel32.dll", SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
+  internal static extern bool IsProcessInJob(SafeFileHandle process, IntPtr job, [MarshalAs(UnmanagedType.Bool)] out bool result);
+  [DllImport("ntdll.dll")]
+  internal static extern int NtQueryInformationJobObject(IntPtr job, int informationClass, IntPtr information, uint length, out uint returned);
+  [DllImport("ntdll.dll")]
+  internal static extern int NtQueryObject(SafeFileHandle handle, int informationClass, IntPtr information, uint length, out uint returned);
+  [DllImport("ntdll.dll")]
+  internal static extern int NtOpenProcess(out SafeFileHandle process, uint access, ref ObjectAttributes attributes, ref ClientId clientId);
   [DllImport("kernel32.dll")] internal static extern uint GetCurrentThreadId();
    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
    internal static extern SafeFileHandle CreateMutexExW(ref SecurityAttributes attributes, string name, uint flags, uint access);
@@ -192,6 +211,8 @@ namespace DSHOwnerNative {
   internal static extern bool GetAclInformation(IntPtr acl, out AclSizeInfo information, uint size, int informationClass);
   [DllImport("advapi32.dll", SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
   internal static extern bool GetAce(IntPtr acl, uint index, out IntPtr ace);
+   [DllImport("advapi32.dll", SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
+   internal static extern bool CheckTokenMembership(IntPtr token, IntPtr sid, [MarshalAs(UnmanagedType.Bool)] out bool member);
   [DllImport("advapi32.dll")] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool IsValidSid(IntPtr sid);
   [DllImport("advapi32.dll")] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool IsValidSecurityDescriptor(IntPtr descriptor);
   [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
@@ -243,14 +264,16 @@ namespace DSHOwnerNative {
  internal sealed class DirectoryChain : IDisposable {
   internal readonly List<SafeFileHandle> Handles = new List<SafeFileHandle>();
   internal readonly List<FileIdentity> Identities = new List<FileIdentity>();
-  internal SafeFileHandle Parent { get { return Handles[Handles.Count - 1]; } }
+  private readonly bool runtimeRoot;
+   internal DirectoryChain(bool runtimeRoot) { this.runtimeRoot = runtimeRoot; }
+   internal SafeFileHandle Parent { get { return Handles[Handles.Count - 1]; } }
   public void Verify() {
    for (int i = 0; i < Handles.Count; ++i) {
     Native.CheckKind(Handles[i], true);
      Native.CheckAncestorSecurity(Handles[i], i == 0 && Handles.Count > 1);
     Native.Match(Native.Identify(Handles[i]), Identities[i]);
    }
-   Native.CheckPrivate(Parent);
+   Native.CheckPrivate(Parent, runtimeRoot);
   }
   public void Dispose() {
    for (int i = Handles.Count - 1; i >= 0; --i) Handles[i].Dispose();
@@ -264,25 +287,56 @@ namespace DSHOwnerNative {
   private const long FileTimeEpoch = 116444736000000000L;
   private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
   private static readonly string UserSid = WindowsIdentity.GetCurrent().User.Value;
+   private const string AdministratorsSid = "S-1-5-32-544";
+   private static string win10RuntimeRoot;
   private static void Fail(string code) { throw new SafeFailure(code); }
-  private static void Platform() {
+  // Return true only for the Windows 10 ABI. The existing Windows 11
+  // process-membership proof is not optional on any build that used it before.
+  private static bool Platform() {
    VersionInfo v = new VersionInfo();
    v.Size = (uint)Marshal.SizeOf(typeof(VersionInfo));
-   if (IntPtr.Size != 8 || Api.RtlGetVersion(ref v) != 0 || v.Major != 10 || v.Build < 22621)
-    Fail("OWNER_NATIVE_UNSUPPORTED");
-   // Old kernels without the known process-membership ABI are unsupported.
-   // Namespace evidence comes from host-silo Global mutexes, not sockets.
-   // File-handle capability checks do not establish a loopback guard namespace.
+   if (IntPtr.Size != 8 || Api.RtlGetVersion(ref v) != 0 || v.Major != 10 ||
+       (v.Build != 19045 && v.Build < 22621)) Fail("OWNER_NATIVE_UNSUPPORTED");
+   return v.Build == 19045;
+  }
+  internal static void CheckCompatibilityScope(string runtimeRoot = null) {
+   // Every console operation, including read-only batches, starts in this
+   // scope. Keep directory loops on the existing pinned handles.
+   bool windows10 = Platform();
+    if (windows10) CheckGuardNamespace(true);
+    // The original request fixes this profile scope for the helper's lifetime.
+    // Subsequent keeper queries cannot nominate a different private root.
+    win10RuntimeRoot = windows10 ? runtimeRoot : null;
+  }
+  private static void CheckGuardNamespace(bool windows10) {
+   using (SafeFileHandle self = Api.OpenProcess(0x1000 | Synchronize, false, Api.GetCurrentProcessId())) {
+    if (self == null || self.IsInvalid) Fail("OWNER_NATIVE_NAMESPACE_UNKNOWN");
+    CheckProcessNamespace(self, windows10);
+    if (!windows10) return;
+    // This synchronous console thread does not attach to silos or impersonate.
+    // In particular, do not trust the primary token if a thread token exists.
+    SafeFileHandle threadToken;
+    bool impersonating = Api.OpenThreadToken(new IntPtr(-2), 8, true, out threadToken);
+    int tokenError = Marshal.GetLastWin32Error();
+    if (threadToken != null) threadToken.Dispose();
+    if (impersonating || tokenError != 1008) Fail("OWNER_NATIVE_NAMESPACE_UNKNOWN");
+    bool inJob;
+    if (!Api.IsProcessInJob(self, IntPtr.Zero, out inJob)) Fail("OWNER_NATIVE_NAMESPACE_UNKNOWN");
+    if (!inJob) return;
+    // 19045 class 37 walks the current Job's ancestry for both application
+    // and server silos. Only STATUS_JOB_NO_CONTAINER proves a regular Job.
+    IntPtr information = Marshal.AllocHGlobal(512);
+    try {
+     uint returned;
+     if (Api.NtQueryInformationJobObject(IntPtr.Zero, 37, information, 512, out returned) != unchecked((int)0xc0000509U))
+      Fail("OWNER_NATIVE_NAMESPACE_UNKNOWN");
+    } finally { Marshal.FreeHGlobal(information); }
+   }
   }
   private static string GuardScope(string boot) {
-    // Supported scope is the host-silo Global kernel-object namespace. Do not
-    // infer it from sockets, dates, sessions, or the reserved compartment API.
-     using (SafeFileHandle self = Api.OpenProcess(0x1000 | Synchronize, false, Api.GetCurrentProcessId())) {
-      if (self == null || self.IsInvalid) Fail("OWNER_NATIVE_NAMESPACE_UNKNOWN");
-      CheckProcessNamespace(self);
-     }
-     return "windows-kernel:" + boot + ":global-mutex:host-silo:0";
-   }
+   CheckGuardNamespace(Platform());
+   return "windows-kernel:" + boot + ":global-mutex:host-silo:0";
+  }
    private static ulong Time(FT value) { return ((ulong)value.High << 32) | value.Low; }
   private static string Boot() {
    Platform();
@@ -302,25 +356,35 @@ namespace DSHOwnerNative {
     return guid.ToString("D").ToLowerInvariant();
    } finally { Marshal.FreeHGlobal(buffer); }
   }
-  private static void CheckProcessNamespace(SafeFileHandle process) {
-   uint serverSiloId, membershipBytes;
+  private static void CheckProcessNamespace(SafeFileHandle process, bool windows10) {
+   if (!windows10) {
+    uint serverSiloId, membershipBytes;
     if (Api.NtQueryInformationProcess(process, 109, out serverSiloId, 4, out membershipBytes) != 0 ||
         membershipBytes != 4 || serverSiloId != 0) Fail("OWNER_NATIVE_NAMESPACE_UNKNOWN");
-    // An ordinary Job is not a silo namespace; the native membership proof above is authoritative.
+   }
    SafeFileHandle token;
    if (!Api.OpenProcessToken(process, 8, out token)) Fail("OWNER_NATIVE_PROCESS_UNKNOWN");
    using (token) {
     uint appContainer, returned;
     if (!Api.GetTokenInformation(token, 29, out appContainer, 4, out returned) ||
         returned != 4 || appContainer != 0) Fail("OWNER_NATIVE_NAMESPACE_UNKNOWN");
+    if (windows10) {
+     BnoIsolationInfo isolation;
+     if (!Api.GetTokenBnoIsolation(token, 44, out isolation, 16, out returned) ||
+         returned != 16 || isolation.Enabled != 0 || isolation.Prefix != IntPtr.Zero)
+      Fail("OWNER_NATIVE_NAMESPACE_UNKNOWN");
+    }
    }
   }
   public static ProcessIdentity Identity(uint pid) {
    if (pid == 0 || pid > 0x7fffffff) Fail("OWNER_NATIVE_INPUT");
    string boot = Boot();
+   bool windows10 = Platform();
+   if (windows10 && pid != Api.GetCurrentProcessId() && pid != ActualParentPid())
+    Fail("OWNER_NATIVE_PARENT_UNKNOWN");
    using (SafeFileHandle process = Api.OpenProcess(0x1000 | Synchronize, false, pid)) {
     if (process == null || process.IsInvalid) Fail("OWNER_NATIVE_PROCESS_UNKNOWN");
-    CheckProcessNamespace(process);
+    CheckProcessNamespace(process, windows10);
     FT created, exited, kernel, user;
     if (!Api.GetProcessTimes(process, out created, out exited, out kernel, out user) ||
         Time(created) == 0 || Api.WaitForSingleObject(process, 0) != 258)
@@ -337,13 +401,30 @@ namespace DSHOwnerNative {
     Fail("OWNER_NATIVE_INPUT");
    if (Boot() != boot) Fail("OWNER_NATIVE_BOOT_MISMATCH");
     GuardScope(boot); // Unknown namespace must never be converted to death evidence.
-   using (SafeFileHandle process = Api.OpenProcess(0x1000 | Synchronize, false, pid)) {
-    int error = Marshal.GetLastWin32Error();
-    if (process == null || process.IsInvalid) {
-     if (error == 87) return new ProbeResult("dead", "OWNER_PROCESS_ABSENT");
+   bool windows10 = Platform();
+   SafeFileHandle handle;
+   if (windows10) {
+    // The verified host helper looks up the journaled PID in the host CID
+    // table. Do not turn access errors or other invalid parameters into death.
+    ObjectAttributes attributes = new ObjectAttributes { Length = (uint)Marshal.SizeOf(typeof(ObjectAttributes)) };
+    ClientId clientId = new ClientId { Process = new IntPtr((long)pid) };
+    int status = Api.NtOpenProcess(out handle, 0x1000 | Synchronize, ref attributes, ref clientId);
+    if (status != 0) {
+     if (handle != null) handle.Dispose();
+     if (status == unchecked((int)0xc000000bU)) return new ProbeResult("dead", "OWNER_PROCESS_ABSENT");
      Fail("OWNER_NATIVE_PROCESS_UNKNOWN");
     }
-    CheckProcessNamespace(process);
+   } else {
+    handle = Api.OpenProcess(0x1000 | Synchronize, false, pid);
+    int error = Marshal.GetLastWin32Error();
+    if ((handle == null || handle.IsInvalid) && error == 87) {
+     if (handle != null) handle.Dispose();
+     return new ProbeResult("dead", "OWNER_PROCESS_ABSENT");
+    }
+   }
+   using (SafeFileHandle process = handle) {
+    if (process == null || process.IsInvalid) Fail("OWNER_NATIVE_PROCESS_UNKNOWN");
+    CheckProcessNamespace(process, windows10);
     FT created, exited, kernel, user;
     if (!Api.GetProcessTimes(process, out created, out exited, out kernel, out user) || Time(created) == 0)
      Fail("OWNER_NATIVE_PROCESS_UNKNOWN");
@@ -390,9 +471,29 @@ namespace DSHOwnerNative {
      if (!userAllowed || !systemAllowed) Fail("OWNER_NATIVE_GUARD_UNKNOWN");
     } finally { if (descriptor != IntPtr.Zero) Api.LocalFree(descriptor); }
    }
+   private static void CheckWin10MutexName(SafeFileHandle handle, string name) {
+    // Prove the actual opened object is the original host object, rather than
+    // relying on the Win32 Global prefix when its resolution is uncertain.
+    string expected = @"\BaseNamedObjects\" + name;
+    IntPtr buffer = Marshal.AllocHGlobal(512);
+    try {
+     uint returned;
+     int header = Marshal.SizeOf(typeof(UnicodeString));
+     if (Api.NtQueryObject(handle, 1, buffer, 512, out returned) != 0 || returned < header || returned > 512)
+      Fail("OWNER_NATIVE_GUARD_UNKNOWN");
+     UnicodeString actual = (UnicodeString)Marshal.PtrToStructure(buffer, typeof(UnicodeString));
+     long offset = actual.Buffer.ToInt64() - buffer.ToInt64();
+     if (actual.Length != 2 * expected.Length || actual.MaximumLength < actual.Length ||
+         offset < header || offset > returned || actual.Length > returned - offset ||
+         !String.Equals(Marshal.PtrToStringUni(actual.Buffer, actual.Length / 2), expected, StringComparison.Ordinal))
+      Fail("OWNER_NATIVE_GUARD_UNKNOWN");
+    } finally { Marshal.FreeHGlobal(buffer); }
+   }
    private static KernelMutexLease AcquireKernel(string key) {
     if (!Regex.IsMatch(key ?? "", @"^[0-9a-f]{64}$")) Fail("OWNER_NATIVE_INPUT");
     GuardScope(Boot());
+    bool windows10 = Platform();
+    string name = "DSH-DualTransfer-C65-" + key;
     IntPtr security = IntPtr.Zero; SafeFileHandle handle = null; bool acquired = false;
     try {
      string sddl = "O:" + UserSid + "D:P(A;;0x001F0001;;;" + UserSid + ")(A;;0x001F0001;;;SY)";
@@ -402,9 +503,10 @@ namespace DSHOwnerNative {
      SecurityAttributes attributes = new SecurityAttributes();
      attributes.Length = (uint)Marshal.SizeOf(typeof(SecurityAttributes));
      attributes.Descriptor = security; attributes.Inherit = false;
-     handle = Api.CreateMutexExW(ref attributes, @"Global\DSH-DualTransfer-C65-" + key, 0,
+     handle = Api.CreateMutexExW(ref attributes, @"Global\" + name, 0,
        ReadControl | Synchronize | 1U);
      if (handle == null || handle.IsInvalid) Fail("OWNER_NATIVE_GUARD_UNKNOWN");
+     if (windows10) CheckWin10MutexName(handle, name);
      CheckKernelSecurity(handle);
      uint wait = Api.WaitForSingleObject(handle, 0);
      if (wait == 258) Fail("OWNER_NATIVE_GUARD_BUSY");
@@ -474,7 +576,7 @@ namespace DSHOwnerNative {
     SafeFileHandle process = Api.OpenProcess(0x1000 | Synchronize, false, expected.pid);
     try {
      if (process == null || process.IsInvalid) Fail("OWNER_NATIVE_PARENT_UNKNOWN");
-     CheckProcessNamespace(process);
+     CheckProcessNamespace(process, Platform());
      FT created, exited, kernel, user;
      if (!Api.GetProcessTimes(process, out created, out exited, out kernel, out user) ||
          Time(created) == 0 || Time(created).ToString(Invariant) != expected.birth ||
@@ -534,13 +636,13 @@ namespace DSHOwnerNative {
    value.nodeBirth = unixNs.ToString(Invariant);
    return value;
   }
-  internal static void CheckPrivate(SafeFileHandle handle) { CheckAcl(handle, true); }
+  internal static void CheckPrivate(SafeFileHandle handle, bool runtimeRoot = false) { CheckAcl(handle, true, runtimeRoot: runtimeRoot); }
   internal static void CheckAncestorSecurity(SafeFileHandle handle, bool volumeRootAncestor) { CheckAcl(handle, false, volumeRootAncestor); }
   private static bool TrustedSid(string sid, bool volumeRootAncestor = false) {
-   return sid == UserSid || sid == "S-1-5-18" || sid == "S-1-5-32-544" ||
+   return sid == UserSid || sid == "S-1-5-18" || sid == AdministratorsSid ||
      (volumeRootAncestor && sid == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
   }
-  private static void CheckAcl(SafeFileHandle handle, bool requirePrivate, bool volumeRootAncestor = false) {
+  private static void CheckAcl(SafeFileHandle handle, bool requirePrivate, bool volumeRootAncestor = false, bool runtimeRoot = false) {
    IntPtr owner, group, dacl, sacl, descriptor;
    uint status = Api.GetSecurityInfo(handle, 1, 1 | 4, out owner, out group, out dacl, out sacl, out descriptor);
    if (status != 0) Fail("OWNER_NATIVE_ACL_UNKNOWN");
@@ -549,10 +651,19 @@ namespace DSHOwnerNative {
     if (descriptor == IntPtr.Zero || !Api.IsValidSecurityDescriptor(descriptor) ||
         !Api.GetSecurityDescriptorControl(descriptor, out control, out revision) || (control & 4) == 0 ||
         owner == IntPtr.Zero || !Api.IsValidSid(owner) ||
-        (requirePrivate ? new SecurityIdentifier(owner).Value != UserSid : !TrustedSid(new SecurityIdentifier(owner).Value, volumeRootAncestor)) ||
         dacl == IntPtr.Zero || !Api.GetAclInformation(dacl, out size, (uint)Marshal.SizeOf(typeof(AclSizeInfo)), 2) ||
         size.AceCount < 1 || size.AceCount > 1024 || size.AclBytesInUse > 65535)
      Fail("OWNER_NATIVE_ACL_UNKNOWN");
+    string ownerSid = new SecurityIdentifier(owner).Value;
+    bool groupOwnedRoot = requirePrivate && ownerSid != UserSid;
+    if (groupOwnedRoot) {
+     bool member;
+     if (!runtimeRoot || ownerSid != AdministratorsSid ||
+         !Api.CheckTokenMembership(IntPtr.Zero, owner, out member) || !member) Fail("OWNER_NATIVE_ACL_UNKNOWN");
+    } else if (!requirePrivate && !TrustedSid(ownerSid, volumeRootAncestor)) Fail("OWNER_NATIVE_ACL_UNKNOWN");
+    const uint fullDirectoryAccess = 0x001F01FFU; // FILE_ALL_ACCESS
+    const uint ownerAclAccess = ReadControl | 0x00040000U; // READ_CONTROL | WRITE_DAC
+    uint userAccess = 0, adminAccess = 0;
     bool userAllowed = false;
     for (uint i = 0; i < size.AceCount; ++i) {
      IntPtr ace;
@@ -563,17 +674,30 @@ namespace DSHOwnerNative {
      IntPtr sid = IntPtr.Add(ace, 8);
      if (!Api.IsValidSid(sid)) Fail("OWNER_NATIVE_ACL_UNKNOWN");
      string value = new SecurityIdentifier(sid).Value;
-     // Deny and inherit-only ACEs grant no effective access to this object.
-     if (kind == 1 || (flags & 8) != 0) continue;
+     if ((flags & 8) != 0) continue; // Inherit-only, not an ACE on this object.
      uint mask = unchecked((uint)Marshal.ReadInt32(ace, 4));
+     if (kind == 1) {
+      // A deny can invalidate the affirmative access proof in this case.
+      if (groupOwnedRoot && mask != 0) Fail("OWNER_NATIVE_ACL_UNKNOWN");
+      continue;
+     }
      // Existing inherited private ACLs are accepted, but no untrusted ancestor
      // owner/WRITE_DAC/WRITE_OWNER can propagate an ACL change into the target.
      if (mask != 0 && !TrustedSid(value, !requirePrivate && volumeRootAncestor) &&
          (requirePrivate || (mask & (0x000C0000U | 0x10000000U)) != 0))
       Fail("OWNER_NATIVE_ACL_UNKNOWN");
      if (value == UserSid && mask != 0) userAllowed = true;
+     if (groupOwnedRoot) {
+      uint access = (mask & 0x10000000U) != 0 ? fullDirectoryAccess : mask;
+      if (value == UserSid) userAccess |= access;
+      if (value == AdministratorsSid) adminAccess |= access;
+     }
     }
     if (requirePrivate && !userAllowed) Fail("OWNER_NATIVE_ACL_UNKNOWN");
+    // Owner rights must already be granted to Administrators by the DACL.
+    // Also require this user's own full access; an inherited allow is valid.
+    if (groupOwnedRoot && ((userAccess & fullDirectoryAccess) != fullDirectoryAccess ||
+         (adminAccess & ownerAclAccess) != ownerAclAccess)) Fail("OWNER_NATIVE_ACL_UNKNOWN");
    } finally { if (descriptor != IntPtr.Zero) Api.LocalFree(descriptor); }
   }
   private static void Name(string name) {
@@ -637,7 +761,8 @@ namespace DSHOwnerNative {
    string[] names = remaining.Length == 0 ? new string[0] : remaining.Split('\\');
    if (names.Length > 128) Fail("OWNER_NATIVE_LIMIT");
    foreach (string name in names) Name(name);
-   DirectoryChain chain = new DirectoryChain();
+   DirectoryChain chain = new DirectoryChain(names.Length != 0 &&
+      String.Equals(directory, win10RuntimeRoot, StringComparison.Ordinal));
    try {
     SafeFileHandle handle = Api.CreateFileW("\\\\?\\" + root, ReadControl | Synchronize | ReadAttributes | 0x20U,
       3, IntPtr.Zero, 3, 0x02000000 | 0x00200000, IntPtr.Zero);
@@ -1041,6 +1166,7 @@ namespace DSHOwnerNative {
     catch { throw new SafeFailure("OWNER_NATIVE_INPUT"); }
     VerifyImage(request);
     string operation = Text(request, "operation");
+    Native.CheckCompatibilityScope(Text(request, "runtimeRoot", true));
     if (operation == "kernelGuard") {
      // Synchronous Main -> ONE Native invocation -> ONE OS owning thread.
      // Native itself exits nonzero on every failure after its ready response.

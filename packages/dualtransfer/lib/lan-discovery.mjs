@@ -2,6 +2,7 @@ import dgram from 'node:dgram';
 import { isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomUUID } from 'node:crypto';
+import { createLanPairingCode, LAN_CODE_PROTOCOL } from './lan-pairing-code.mjs';
 
 export const LAN_DISCOVERY_GROUP = '239.255.77.77';
 export const LAN_DISCOVERY_PORT = 47691;
@@ -109,15 +110,56 @@ const incomingKey = (id, host) => `${id}:${host}`;
 function erase(credential) { credential.key?.fill(0); credential.key = null; }
 
 // No socket, timer, advertisement read, file or network activity occurs at construction.
-export function createLanDiscovery({ getAdvertisement, createSocket = options => dgram.createSocket(options),
+export function createLanDiscovery({ getAdvertisement, canOfferCode = () => true, createSocket = options => dgram.createSocket(options),
   now = Date.now, interfaces = networkInterfaces } = {}) {
-  if (typeof getAdvertisement !== 'function' || typeof createSocket !== 'function' || typeof now !== 'function'
-    || typeof interfaces !== 'function') throw code('OPTIONS_INVALID');
+  if (typeof getAdvertisement !== 'function' || typeof canOfferCode !== 'function' || typeof createSocket !== 'function'
+    || typeof now !== 'function' || typeof interfaces !== 'function') throw code('OPTIONS_INVALID');
   let socket = null, opening = null, closing = null, pending = null;
-  let optIn = false, multicastSend = null, lifecycle = 0;
+  let legacyRequested = false, optIn = false, multicastSend = null, lifecycle = 0;
   let expiryTimer = null, nextExpiry = Infinity;
   const joined = new Set(), candidates = new Map(), answered = new Map(), incoming = new Map(), probes = new Map();
   function local() { try { return advertisement(getAdvertisement()); } catch { return null; } }
+  const codes = createLanPairingCode({ open: openCodeSocket, local, normalizeAdvertisement: advertisement,
+    available: canOfferCode, now });
+  async function openCodeSocket() {
+    await start();
+    const owned = socket;
+    if (!owned) throw code('STOPPED');
+    const paths = reconcileMemberships(owned, privateScopes(interfaces)).filter(Boolean);
+    if (!paths.length) throw code('FAILED');
+    return {
+      port: LAN_DISCOVERY_PORT,
+      scope(host) {
+        if (socket !== owned || opening) return null;
+        const scopes = privateScopes(interfaces), ids = matchingScopes(host, scopes);
+        if (ids.length !== 1) return null;
+        const match = scopes.find(item => item.id === ids[0]);
+        return paths.includes(match.host) && joined.has(match.host) ? match : null;
+      },
+      send: (value, port, host) => send(owned, value, port, host),
+      async multicast(value, sent, current) {
+        let success = false;
+        for (const host of paths) {
+          if (socket !== owned || !current() || multicastSend) break;
+          try { owned.setMulticastInterface(host); } catch { continue; }
+          const ids = privateScopes(interfaces).filter(item => item.host === host).map(item => item.id);
+          if (!ids.length) continue;
+          for (const id of ids) sent.add(id);
+          const ok = await new Promise(resolve => {
+            function complete(delivered) {
+              if (multicastSend === complete) multicastSend = null;
+              resolve(delivered);
+            }
+            multicastSend = complete;
+            send(owned, value, LAN_DISCOVERY_PORT, LAN_DISCOVERY_GROUP, complete);
+          });
+          if (ok) success = true;
+          else for (const id of ids) sent.delete(id);
+        }
+        return success;
+      },
+    };
+  }
   function prune(time) {
     for (const [key, item] of candidates) {
       if (item.legacy?.expiresAt <= time) item.legacy = null;
@@ -161,7 +203,8 @@ export function createLanDiscovery({ getAdvertisement, createSocket = options =>
     expiryTimer = null; nextExpiry = Infinity;
     for (const item of candidates.values()) if (item.pair) erase(item.pair);
     for (const item of incoming.values()) erase(item);
-    joined.clear(); optIn = false; multicastSend = null;
+    codes.stop();
+    joined.clear(); legacyRequested = false; optIn = false; multicastSend = null;
     candidates.clear(); answered.clear(); incoming.clear(); probes.clear();
   }
   function stillLocal(item, ad, scopes) {
@@ -199,6 +242,10 @@ export function createLanDiscovery({ getAdvertisement, createSocket = options =>
     if (privateIPv4(host) === null) return null;
     prune(now());
     return take(incoming.get(incomingKey(candidateId, host)));
+  }
+  function takeCodeIncoming(candidateId, remoteAddress, localAddress, localPort) {
+    const host = socketIPv4(remoteAddress);
+    return privateIPv4(host) === null ? null : codes.takeIncoming(candidateId, host, socketIPv4(localAddress), localPort);
   }
   function send(owned, value, port, host, complete = () => {}) {
     const bytes = Buffer.from(JSON.stringify(value));
@@ -316,7 +363,8 @@ export function createLanDiscovery({ getAdvertisement, createSocket = options =>
       const text = bytes.toString('utf8'); if (!Buffer.from(text).equals(bytes)) return;
       value = JSON.parse(text);
     } catch { return; }
-    if (!value || value.protocol !== LAN_DISCOVERY_PROTOCOL || typeof value.nonce !== 'string' || !UUID.test(value.nonce)) return;
+    if (value?.protocol === LAN_CODE_PROTOCOL) { codes.receive(value, rinfo); return; }
+    if (!legacyRequested || !value || value.protocol !== LAN_DISCOVERY_PROTOCOL || typeof value.nonce !== 'string' || !UUID.test(value.nonce)) return;
     if (value.type === 'query' && exact(value, ['protocol', 'type', 'nonce'])) {
       const ad = local(); if (!ad) return;
       const key = `${rinfo.address}:${rinfo.port}:${value.nonce}`, time = now();
@@ -427,7 +475,9 @@ export function createLanDiscovery({ getAdvertisement, createSocket = options =>
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 5000
       || (signal !== undefined && !(signal instanceof AbortSignal))) throw code('OPTIONS_INVALID');
     if (signal?.aborted) throw code('ABORTED');
-    if (pending) throw code('PENDING');
+    // The last send of a cancelled short-code lookup can still own the socket.
+    // Do not start a legacy scan that could time out without sending a query.
+    if (pending || codes.joining() || multicastSend) throw code('PENDING');
     return new Promise((resolve, reject) => {
       let timer, done = false;
       const operation = { nonce: randomUUID(), socket: null, pair: null, advance: null,
@@ -465,6 +515,7 @@ export function createLanDiscovery({ getAdvertisement, createSocket = options =>
       const wasReady = socket && !opening;
       start().then(() => {
         if (pending !== operation || done || !socket) return;
+        legacyRequested = true;
         operation.socket = socket;
         const scopes = privateScopes(interfaces);
         const paths = wasReady ? reconcileMemberships(socket, scopes) : [...joined];
@@ -497,5 +548,10 @@ export function createLanDiscovery({ getAdvertisement, createSocket = options =>
     closing = close(owned).finally(() => { closing = null; });
     return closing;
   }
-  return Object.freeze({ start, discover, snapshot, takeCandidate, takeIncoming, stop });
+  return Object.freeze({ start: async () => { await start(); legacyRequested = true; }, discover, snapshot, takeCandidate, takeIncoming, stop,
+    generateCode: codes.generate, cancelCode: codes.cancel, codeStatus: codes.status, takeCodeIncoming,
+    connectCode(options) {
+      if (pending || multicastSend) throw code('PENDING');
+      return codes.connect(options);
+    } });
 }

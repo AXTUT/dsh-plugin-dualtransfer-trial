@@ -133,6 +133,9 @@ function validateState(state, binding) {
   } else if (state.records.some(r => r.state === 'batched')) fail('CORRUPT_JOURNAL');
 }
 
+// Runtime can verify an inbox before retiring its old lease, without opening it.
+export { validateState as validateCoreJournalState };
+
 const MAX_RESUME_BYTES = MAX_JOURNAL_BYTES;
 const RESUME_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\s\S])/;
 const RESUME_ROOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\s\S])/;

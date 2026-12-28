@@ -6,6 +6,9 @@ import { assertRuntimeCapability, beginRuntimeBarrierAsync as beginRuntimeBarrie
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$(?![\s\S])/;
 const KEY = /^[a-f0-9]{64}$(?![\s\S])/;
+export const MAX_PAIRED_DEVICES = 4;
+const trusts = value => [value.trust, ...(value.additionalTrusts ?? [])].filter(Boolean);
+const samePair = (a, b) => a.peerDeviceId === b.peerDeviceId || a.peerPublicKey === b.peerPublicKey || a.pairingId === b.pairingId;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$(?![\s\S])/;
 const assert = (yes, code) => { if (!yes) throw failure(code); };
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -44,14 +47,14 @@ function pair(value, pending = false) {
 }
 function validate(value) {
   const keys = ['schema', 'deviceId', 'publicKey', 'privateKey', 'invitation', 'pending', 'trust'];
-  publicObject(value, value?.schema === 2 ? [...keys, 'listener'] : keys);
-  assert((value.schema === 1 || value.schema === 2) && UUID.test(value.deviceId) && typeof value.privateKey === 'string' && value.privateKey.length <= 256 && BASE64.test(value.privateKey), 'AGENT_IDENTITY_CORRUPT');
+  publicObject(value, value?.schema === 3 ? [...keys, 'listener', 'additionalTrusts'] : value?.schema === 2 ? [...keys, 'listener'] : keys);
+  assert([1, 2, 3].includes(value.schema) && UUID.test(value.deviceId) && typeof value.privateKey === 'string' && value.privateKey.length <= 256 && BASE64.test(value.privateKey), 'AGENT_IDENTITY_CORRUPT');
   const publicKey = publicKeyObject(value.publicKey);
   try {
     const privateKey = createPrivateKey({ key: Buffer.from(value.privateKey, 'base64'), type: 'pkcs8', format: 'der' });
     assert(privateKey.asymmetricKeyType === 'ed25519' && createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).equals(publicKey.export({ format: 'der', type: 'spki' })), 'AGENT_IDENTITY_CORRUPT');
   } catch { throw failure('AGENT_IDENTITY_CORRUPT'); }
-  if (value.schema === 2 && value.listener !== null) {
+  if (value.schema >= 2 && value.listener !== null) {
     const listener = publicObject(value.listener, ['port']);
     assert(Number.isInteger(listener.port) && listener.port >= 1 && listener.port <= 65535, 'AGENT_IDENTITY_CORRUPT');
   }
@@ -61,19 +64,31 @@ function validate(value) {
   }
   if (value.pending !== null) pair(value.pending, true);
   if (value.trust !== null) pair(value.trust);
-  assert(!(value.pending && value.trust), 'AGENT_IDENTITY_CORRUPT');
-  for (const candidate of [value.pending, value.trust]) if (candidate) assert(candidate.peerDeviceId !== value.deviceId && candidate.peerPublicKey !== value.publicKey, 'AGENT_IDENTITY_CORRUPT');
+  if (value.schema === 3) {
+    assert(Array.isArray(value.additionalTrusts) && value.additionalTrusts.length <= MAX_PAIRED_DEVICES - 1, 'AGENT_IDENTITY_CORRUPT');
+    for (const item of value.additionalTrusts) pair(item);
+  } else assert(!(value.pending && value.trust), 'AGENT_IDENTITY_CORRUPT');
+  const accepted = trusts(value), pairs = value.pending ? [...accepted, value.pending] : accepted;
+  assert(pairs.length <= MAX_PAIRED_DEVICES, 'AGENT_IDENTITY_CORRUPT');
+  for (let i = 0; i < pairs.length; i++) {
+    const candidate = pairs[i];
+    assert(candidate.peerDeviceId !== value.deviceId && candidate.peerPublicKey !== value.publicKey
+      && !pairs.slice(0, i).some(item => samePair(item, candidate)), 'AGENT_IDENTITY_CORRUPT');
+  }
   return value;
 }
+const pairingSummary = item => Object.freeze({ pairingId: item.pairingId, generation: item.generation, deviceId: item.peerDeviceId });
+const pairingSummaries = value => Object.freeze(value ? trusts(value).map(pairingSummary) : []);
 
 /** Display-only persisted pairing. This does not open an identity or grant transport authority. */
 export function readAgentPeerPairingSummary({ directory } = {}) {
   assert(typeof directory === 'string' && path.isAbsolute(directory) && path.resolve(directory) !== path.parse(directory).root, 'AGENT_IDENTITY_OPTIONS_INVALID');
   const stored = readPrivate(path.join(directory, 'peer-identity.json'));
-  if (stored === null) return Object.freeze({ pairingKnown: true, paired: false, deviceId: null, peerDeviceId: null, pairingId: null });
+  if (stored === null) return Object.freeze({ pairingKnown: true, paired: false, deviceId: null, peerDeviceId: null, pairingId: null, devices: Object.freeze([]) });
   const state = validate(stored);
   return Object.freeze({ pairingKnown: true, paired: state.trust !== null, deviceId: state.deviceId,
-    peerDeviceId: state.trust?.peerDeviceId ?? null, pairingId: state.trust?.pairingId ?? null });
+    peerDeviceId: state.trust?.peerDeviceId ?? null, pairingId: state.trust?.pairingId ?? null,
+    devices: Object.freeze(pairingSummaries(state).map(item => Object.freeze({ ...item, connected: false, sessionMultiplex: false }))) });
 }
 
 /** Private capability for the transport implementation, never expose this object to RPC/tools. */
@@ -117,6 +132,12 @@ export function createAgentPeerIdentity({ directory, now = Date.now, runtime } =
     catch (error) { fault = /^AGENT_|^PRIVATE_|^PRODUCT_OWNER_/.test(error.code ?? '') ? error.code : 'AGENT_IDENTITY_IO'; throw failure(fault); }
   }
   function pending(id) { active(); assert(value.pending && value.pending.pairingId === id && value.pending.expiresAt > timestamp(), 'AGENT_PAIRING_EXPIRED'); return value.pending; }
+  function canPair(candidate) {
+    active(); const accepted = trusts(value);
+    return value.pending === null && accepted.length < MAX_PAIRED_DEVICES && (!candidate
+      || (candidate.peerDeviceId !== value.deviceId && candidate.peerPublicKey !== value.publicKey
+        && !accepted.some(item => samePair(item, candidate))));
+  }
   const api = {
     async open() {
       assert(!closed, 'AGENT_IDENTITY_CLOSED');
@@ -174,7 +195,8 @@ export function createAgentPeerIdentity({ directory, now = Date.now, runtime } =
       return Object.freeze({ deviceId: value?.deviceId ?? null, fingerprint: value ? publicFingerprint(value.publicKey) : null,
         paired: Boolean(value?.trust), peerDeviceId: value?.trust?.peerDeviceId ?? value?.pending?.peerDeviceId ?? null,
         peerFingerprint: value?.trust || value?.pending ? publicFingerprint((value.trust ?? value.pending).peerPublicKey) : null,
-        pairingId: value?.trust?.pairingId ?? null, generation: value?.trust?.generation ?? null,
+        pendingFingerprint: value?.pending ? publicFingerprint(value.pending.peerPublicKey) : null,
+        pairingId: value?.trust?.pairingId ?? null, generation: value?.trust?.generation ?? null, devices: pairingSummaries(value),
         pendingPairingId: value?.pending?.pairingId ?? null, pendingExpiresAt: value?.pending?.expiresAt ?? null,
         invitationPending: Boolean(value?.invitation && !value.invitation.used && value.invitation.expiresAt > timestamp()), errorCode: fault });
     },
@@ -184,20 +206,25 @@ export function createAgentPeerIdentity({ directory, now = Date.now, runtime } =
       durable();
       assert(Number.isInteger(port) && port >= 1 && port <= 65535, 'AGENT_IDENTITY_LISTENER_INVALID');
       assert(!value.listener || value.listener.port === port, 'AGENT_IDENTITY_LISTENER_CONFLICT');
-      if (!value.listener) commit({ ...value, schema: 2, listener: { port } });
+      if (!value.listener) commit({ ...value, schema: Math.max(2, value.schema), listener: { port } });
       return Object.freeze({ port });
     },
     // Private transport CAS: the owner and the signed TLS proof are checked by
     // the caller; this guard additionally preserves the complete captured trust.
     updateEndpoint(expectedTrust, endpoint) {
       durable(); const next = validateAgentPeerEndpoint(endpoint);
-      assert(value.trust && JSON.stringify(value.trust) === JSON.stringify(expectedTrust), 'AGENT_PEER_ENDPOINT_STALE');
-      if (JSON.stringify(value.trust.endpoint) !== JSON.stringify(next)) commit({ ...value, trust: { ...value.trust, endpoint: next } });
+      const current = trusts(value).find(item => item.pairingId === expectedTrust?.pairingId);
+      assert(current && JSON.stringify(current) === JSON.stringify(expectedTrust), 'AGENT_PEER_ENDPOINT_STALE');
+      if (JSON.stringify(current.endpoint) !== JSON.stringify(next)) {
+        const updated = { ...current, endpoint: next };
+        commit(value.trust === current ? { ...value, trust: updated }
+          : { ...value, additionalTrusts: value.additionalTrusts.map(item => item === current ? updated : item) });
+      }
       return next;
     },
     sign(data) { durable(); return sign(null, bytes(data), createPrivateKey({ key: Buffer.from(value.privateKey, 'base64'), type: 'pkcs8', format: 'der' })).toString('base64'); },
     createInvitation({ ttlMs = 120000 } = {}) {
-      active(); assert(!value.trust && !value.pending, 'AGENT_PAIR_ALREADY_PRESENT');
+      assert(canPair(), 'AGENT_PAIR_ALREADY_PRESENT');
       assert(Number.isSafeInteger(ttlMs) && ttlMs >= 100 && ttlMs <= 300000, 'AGENT_INVITATION_TTL_INVALID');
       const invitation = { id: randomUUID(), key: randomBytes(32).toString('hex'), expiresAt: timestamp() + ttlMs, used: false };
       commit({ ...value, invitation });
@@ -212,10 +239,12 @@ export function createAgentPeerIdentity({ directory, now = Date.now, runtime } =
       commit({ ...value, invitation: { ...value.invitation, used: true } });
       return value.invitation.expiresAt;
     },
+    canPair,
     beginPairing(candidate) {
-      active(); assert(!value.trust && !value.pending, 'AGENT_PAIR_ALREADY_PRESENT'); pair(candidate, true);
-      assert(candidate.expiresAt > timestamp() && candidate.peerDeviceId !== value.deviceId && candidate.peerPublicKey !== value.publicKey, 'AGENT_PAIRING_INVALID');
-      commit({ ...value, pending: clone(candidate) }); return api.snapshot();
+      pair(candidate, true); assert(canPair(candidate), 'AGENT_PAIR_ALREADY_PRESENT');
+      assert(candidate.expiresAt > timestamp(), 'AGENT_PAIRING_INVALID');
+      const format = value.trust ? { schema: 3, listener: value.listener ?? null, additionalTrusts: value.additionalTrusts ?? [] } : {};
+      commit({ ...value, ...format, pending: clone(candidate) }); return api.snapshot();
     },
     approveLocal(id) { const current = pending(id); commit({ ...value, pending: { ...current, localApproved: true } }); },
     approveRemote(id) { const current = pending(id); commit({ ...value, pending: { ...current, remoteApproved: true } }); },
@@ -226,18 +255,30 @@ export function createAgentPeerIdentity({ directory, now = Date.now, runtime } =
       else {
         // A nearby request stays in its live TLS channel until both people
         // approve. No unapproved request is written or resurrected on restart.
-        assert(!value.trust && !value.pending, 'AGENT_PAIR_ALREADY_PRESENT');
         current = pair(nearby, true);
+        assert(canPair(current), 'AGENT_PAIR_ALREADY_PRESENT');
         assert(current.pairingId === id && current.expiresAt > timestamp(), 'AGENT_PAIRING_EXPIRED');
       }
       assert(current.localApproved && current.remoteApproved, 'AGENT_PAIRING_APPROVAL_REQUIRED');
       const { expiresAt, localApproved, remoteApproved, ...trust } = current;
-      commit({ ...value, pending: null, trust }); return api.snapshot();
+      // Keep the established primary pair even when offline. Forgetting it never
+      // promotes another saved device; only a newly approved pair can fill it.
+      commit(value.trust ? { ...value, schema: 3, listener: value.listener ?? null, pending: null,
+        additionalTrusts: [...(value.additionalTrusts ?? []), trust] } : { ...value, pending: null, trust });
+      return api.snapshot();
     },
     rejectPairing(id) { active(); assert(value.pending && value.pending.pairingId === id, 'AGENT_PAIRING_INVALID'); commit({ ...value, pending: null }); },
-    forgetPairing(id) { active(); assert(value.trust && value.trust.pairingId === id, 'AGENT_PAIRING_INVALID'); commit({ ...value, trust: null }); },
+    forgetPairing(id) {
+      active(); const current = trusts(value).find(item => item.pairingId === id);
+      assert(current, 'AGENT_PAIRING_INVALID');
+      commit(value.trust === current ? { ...value, trust: null }
+        : { ...value, additionalTrusts: value.additionalTrusts.filter(item => item !== current) });
+    },
     pending() { durable(); return value.pending ? clone(value.pending) : null; },
-    trust() { durable(); return value.trust ? clone(value.trust) : null; },
+    trust(deviceId) {
+      durable(); const current = deviceId === undefined ? value.trust : trusts(value).find(item => item.peerDeviceId === deviceId);
+      return current ? clone(current) : null;
+    },
   };
   return Object.freeze(api);
 }

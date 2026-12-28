@@ -97,9 +97,9 @@ export function createProjectBridge({ ctx, controller, isClosed = () => false, s
   });
 }
 
-export function createProjectRpcHandler(connection, bridge, isClosed = () => false) {
+export function createProjectRpcHandler(connection, bridge, isClosed = () => false, isBrowser = peer => peer === connection.browserPeer) {
   const owner = peer => !isClosed() && peer?.principal?.kind === 'owner'
-    && peer === connection.browserPeer && connection.allowsRemoteAuthorities !== true;
+    && isBrowser(peer) && connection.allowsRemoteAuthorities !== true;
   return async (method, request, signal, peer) => {
     try {
       if (!owner(peer)) throw problem('FORBIDDEN');

@@ -61,7 +61,7 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
   const parent = identity(parentIdentity);
   let active = null, index = 0, sequence = 0, recordHash = ZERO;
   let lastCommittedState = null, fenced = false, selectedMarker = null, fault = null;
-  let persisting = false, transitioning = false;
+  let persisting = false, transitioning = false, retirementPredecessors = null;
   function writable() { if (fault) refuse('OWNER_JOURNAL_TRANSITION_UNCERTAIN'); }
   function sameIdentity(a, b) {
     return isDeepStrictEqual(physicalIdentity(identity(a)), physicalIdentity(identity(b)));
@@ -367,10 +367,25 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
     if (header.length + checkpoint.raw.length + original.raw.length > LIMIT) refuse('OWNER_JOURNAL_LIMIT');
     return { header, checkpoint, original };
   }
-  function checkMarker() {
-    if (!selectedMarker) return;
-    const current = inspect(selectedMarker.basename, selectedMarker.identity, selectedMarker.sha256);
+  function checkMarker(marker = selectedMarker) {
+    if (!marker) return;
+    const current = inspect(marker.basename, marker.identity, marker.sha256);
     if (current.bytes !== 0) refuse('OWNER_JOURNAL_COMMIT');
+  }
+  function preserveRetirementTip() {
+    // A recovery's own appends can seal the original tip before old locks retire.
+    const sealed = retirementPredecessors = [];
+    return () => {
+      for (const { boundary, marker, archive } of sealed) {
+        for (const expected of archive ? [archive, boundary] : [boundary]) {
+          const actual = inspect(expected.basename, expected.identity, expected.sha256);
+          if (actual.bytes !== expected.bytes) refuse('OWNER_JOURNAL_IDENTITY');
+        }
+        checkMarker(marker);
+      }
+      checkMarker();
+      retirementPredecessors = null;
+    };
   }
   function rotate(event, state) {
     const generation = randomUUID(), nextIndex = safeNext(index), old = active;
@@ -386,9 +401,11 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
     freshBudget(event, state, generation, nextIndex, predecessor, BOUND_ID);
     // A synchronous transition latch precedes even the first archive effect.
     transitioning = true; effect();
+    let archiveEvidence = null;
     if (firstFence) {
       const original = inspect(old.basename, old.identity, old.sha256);
       const archive = create(archiveName, original.raw);
+      if (retirementPredecessors) archiveEvidence = descriptor(archive);
       const fence = bytesOf(fenceValue(descriptor(old), { basename: archiveName, identity: clone(archive.identity),
         bytes: archive.bytes, sha256: archive.sha256 }));
       if (old.bytes + fence.length > LIMIT) refuse('OWNER_JOURNAL_FENCE_SPACE');
@@ -396,6 +413,7 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
     }
     predecessor = descriptor(active);
     checkMarker();
+    retirementPredecessors?.push({ boundary: predecessor, marker: selectedMarker, archive: archiveEvidence });
     const header = bytesOf(headerValue(generation, nextIndex, predecessor));
     let next = create(`journal-segment-${generation}.jsonl`, header, true);
     const exactBudget = freshBudget(event, state, generation, nextIndex, predecessor, next.identity);
@@ -471,6 +489,6 @@ export function createOwnerJournal({ rootId, parentIdentity, inspectFile, create
       throw error;
     } finally { persisting = false; }
   }
-  return Object.freeze({ initialize, load, preflight, persist, current: () => active,
+  return Object.freeze({ initialize, load, preflight, persist, checkMarker, preserveRetirementTip, current: () => active,
     boundary: () => active ? descriptor(active) : null });
 }

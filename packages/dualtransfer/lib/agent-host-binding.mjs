@@ -713,7 +713,7 @@ export function createAgentHostBinding(input, seams = {}) {
     }));
     const bindingStatus = {
       name: 'dualtransfer_agent_binding_status',
-      description: 'Read-only local status of this exact Agent\'s current Host binding. No arguments or arbitrary IDs. Available only after this Agent-local tool group is registered. A missing peer may be observed but confers no sending, Reader, binding or recovery authority. Does not start, resolve, bind, pump, acquire a lease, query a provider, create/resume a Goal or open a new data root.',
+      description: 'Read-only status of this exact Agent\'s primary binding, not of separately associated Sessions. peerReady and dispatchReady apply only to the primary binding; for an associated destination use dualtransfer_session_targets when available. No arguments or arbitrary IDs. Available only after this Agent-local tool group is registered. A missing peer confers no authority. Does not start, resolve, bind, pump, acquire a lease, query a provider, create/resume a Goal or open a new data root.',
       parameters: {},
       output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: 'LOCAL_AGENT_BINDING_STATUS\n' + JSON.stringify(value) }] },
       execute(_args, exec) {
@@ -721,7 +721,7 @@ export function createAgentHostBinding(input, seams = {}) {
           assertToolCaller(r, exec); return true;
         });
         const context = getContext(undefined, false);
-        return Object.freeze({ phase: r.committed ? 'bound' : 'binding', bound: operation.status === 'confirmed' && r.committed,
+        return Object.freeze({ scope: 'primary-binding', phase: r.committed ? 'bound' : 'binding', bound: operation.status === 'confirmed' && r.committed,
           localReady: operation.localReady, peerReady: context.peerReady, dispatchReady: operation.dispatchReady,
           revision: r.record.revision, errorCode: operation.errorCode });
       },

@@ -20,6 +20,7 @@ import { beginRuntimeBarrierAsync, failRuntimeBarrierAsync, createFailureLatch, 
 
 const SESSION = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$(?![\s\S])/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\s\S])/u;
+const CODE_REQUEST_MS = 20000, MAX_CODE_REQUESTS = 64;
 const MESSAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$(?![\s\S])/u;
 const SCOPE_KEYS = Object.freeze(['pairingId', 'generation', 'localDeviceId', 'peerDeviceId', 'localTargetToken', 'peerTargetToken']);
 const OWNER_DATA_ACTIONS = new Set(['history', 'replyPolicy', 'setReplyPolicy', 'approveReply', 'denyReply', 'clearHistory']);
@@ -83,7 +84,8 @@ export function createAgentOnlyController({ ctx, defineTool, createUserMessage, 
   let sessionHost = null, existingBinding = null, targetDisplayErrorCode = null;
   let disposePromise = null, drainDiagnostic = null, stopAttempt = null, runtime = null, runtimeOpened = false, runtimeOpenStarted = false;
   let ownershipError = null, unsubscribeOwnership = null;
-  const readinessRetirements = new Set();
+  const readinessRetirements = new Set(), codeRequests = new Map();
+  const pairingCodeScope = randomUUID();
   // Only the Host receives this view. Each withdrawal gets a single-call
   // capability; external owner operations still close immediately.
   function hostTransport(transport) {
@@ -113,18 +115,23 @@ export function createAgentOnlyController({ ctx, defineTool, createUserMessage, 
   function assertOpen(assert) { if (closed) throw failure('AGENT_CONTROLLER_CLOSED'); check(assert); }
   // This is a synchronous authority withdrawal, not a physical retirement.
   // Unknown Native effects/handles stay owned; no close, journal, flush or release.
-  function invalidateOwnership(error) {
+  function ownershipStartupStage(error, stage) {
+    return stage === 'ownership-open' && error?.stage === 'startup-recovery' ? 'startup-recovery' : stage;
+  }
+  function invalidateOwnership(error, startupStage = 'ownership-open') {
     if (ownershipError) return;
     ownershipError = error instanceof Error ? error : failure('AGENT_OWNERSHIP_CAPABILITY_REQUIRED');
+    const duringStartup = phase === 'starting' || (runtimeOpenStarted && !runtimeOpened);
     phase = 'failed'; errorCode = code(ownershipError); lifecycle++;
-    failures.capture(ownershipError, { stage: 'ownership-terminal', origin: 'ownership', lifecycle: 'bind' });
+    failures.capture(ownershipError, { stage: duringStartup ? ownershipStartupStage(ownershipError, startupStage) : 'ownership-terminal',
+      origin: 'ownership', lifecycle: duringStartup ? 'start' : 'bind' });
     try { binding?.invalidate(ownershipError); } catch {}
     try { sessionHost?.invalidate(ownershipError); } catch {}
   }
-  function assertRuntimeAuthority() {
+  function assertRuntimeAuthority(startupStage) {
     if (ownershipError) throw ownershipError;
     if (!runtime || typeof runtime.assertHealthy !== 'function') {
-      invalidateOwnership(failure('AGENT_OWNERSHIP_CAPABILITY_REQUIRED')); throw ownershipError;
+      invalidateOwnership(failure('AGENT_OWNERSHIP_CAPABILITY_REQUIRED'), startupStage); throw ownershipError;
     }
     try {
       const healthy = runtime.assertHealthy();
@@ -132,7 +139,7 @@ export function createAgentOnlyController({ ctx, defineTool, createUserMessage, 
         if (types.isPromise(healthy)) healthy.catch(() => {});
         throw failure('AGENT_OWNERSHIP_CAPABILITY_REQUIRED');
       }
-    } catch (error) { invalidateOwnership(error); throw ownershipError; }
+    } catch (error) { invalidateOwnership(error, startupStage); throw ownershipError; }
   }
   function observeOwnership() {
     if (ownershipError) return false;
@@ -212,12 +219,17 @@ export function createAgentOnlyController({ ctx, defineTool, createUserMessage, 
     const canContinueStop = healthy && !closed && phase === 'stopping' && stopAttempt && stopAttempt.session.id === sessionId
       && ctx.agents?.get(sessionId) === stopAttempt.agent && ctx.sessions?.get(sessionId) === stopAttempt.session
       && stopAttempt.agent.session === stopAttempt.session;
-    return { protocol: 'agent-only-v1', agentOnly: true, phase, ...(canContinueStop ? { stopId: stopAttempt.id } : {}),
+    return { protocol: 'agent-only-v1', agentOnly: true, phase, pairingCodeSupported: 3, pairingCodeScope,
+      ...(canContinueStop ? { stopId: stopAttempt.id } : {}),
       errorCode: errorCode ?? existingBinding?.errorCode ?? null, drain: drainDiagnostic,
       rootCause: failures.snapshot() ?? operation?.rootCause ?? null, localEndpoint: endpoint,
       provider: select(p, ['phase', 'listening', 'port', 'leaseHeld', 'errorCode']),
       peer: { ...select(t, ['phase', 'state', 'listening', 'port', 'deviceId', 'paired', 'pairingKnown', 'pairingErrorCode', 'connected', 'peerDeviceId', 'pairingId',
-        'localReady', 'peerReady', 'ready', 'pendingPairingId', 'pendingExpiresAt', 'peerFingerprint', 'invitationPending', 'generation', 'authorityVersion', 'lastErrorCode']),
+        'localReady', 'peerReady', 'ready', 'pendingPairingId', 'pendingExpiresAt', 'pendingFingerprint', 'peerFingerprint', 'invitationPending', 'generation', 'authorityVersion', 'lastErrorCode']),
+        ...(Array.isArray(t.devices) ? { devices: t.devices.map(item => ({ ...select(item, ['deviceId', 'pairingId', 'generation']),
+          connected: healthy && phase === 'running' && item.connected === true,
+          sessionMultiplex: healthy && phase === 'running' && item.sessionMultiplex === true })),
+        pairingAvailable: healthy && phase === 'running' && t.pairingAvailable === true } : {}),
         ...(healthy && phase === 'running' && t.nearbyPairing ? { nearbyPairing: select(t.nearbyPairing, ['pairingId', 'code', 'role', 'localApproved']) } : {}),
         pendingPairings: pairings },
       binding: select(b, ['protocol', 'operationId', 'status', 'phase', 'bound', 'localReady', 'dispatchReady', 'changed', 'errorCode', 'updatedAt', 'expiresAt',
@@ -286,7 +298,7 @@ export function createAgentOnlyController({ ctx, defineTool, createUserMessage, 
     let startupStage = 'source-contract';
     const assertStart = () => {
       assertOpen(assert);
-      if (runtime) assertRuntimeAuthority();
+      if (runtime) assertRuntimeAuthority(startupStage);
       if (phase !== 'starting' || ticket !== lifecycle) throw failure('AGENT_START_RETIRED');
     };
     starting = (async () => {
@@ -300,23 +312,26 @@ export function createAgentOnlyController({ ctx, defineTool, createUserMessage, 
         runtime = await makeOwnership({ directory: root });
         if (!runtime || !['open', 'acquire', 'canAcquire', 'prepareDirectory', 'beginBarrier', 'fail', 'started', 'close', 'snapshot', 'assertHealthy', 'onTerminal']
           .every(key => typeof runtime[key] === 'function')) {
-          invalidateOwnership(failure('AGENT_OWNERSHIP_CAPABILITY_REQUIRED')); throw ownershipError;
+          invalidateOwnership(failure('AGENT_OWNERSHIP_CAPABILITY_REQUIRED'), startupStage); throw ownershipError;
         }
         const ownedRuntime = runtime;
         try {
           unsubscribeOwnership = ownedRuntime.onTerminal(error => {
-            if (runtime === ownedRuntime) invalidateOwnership(error);
+            if (runtime === ownedRuntime) invalidateOwnership(error, startupStage);
           });
           if (typeof unsubscribeOwnership !== 'function') throw failure('AGENT_OWNERSHIP_CAPABILITY_REQUIRED');
-        } catch (error) { invalidateOwnership(error); throw ownershipError; }
+        } catch (error) { invalidateOwnership(error, startupStage); throw ownershipError; }
         assertStart(); runtimeOpenStarted = true;
         await runtime.open(); runtimeOpened = true; assertStart(); startupStage = 'product-owner';
         release = await runtime.acquire(path.join(root, 'owner.lock'), { schema: 1, product: 'dsh-agent-only-v1', pid: process.pid, nonce: randomUUID() });
         assertStart();
         assertStart();
-        peer = makePeer({ directory: path.join(root, 'peer'), host: '0.0.0.0', port: 0, runtime,
-          takeLanPairing: (id, address) => phase === 'running' && ticket === lifecycle && !closed && observeOwnership()
-            ? discovery?.takeIncoming(id, address) ?? null : null,
+        const livePairing = () => !closed && phase === 'running' && ticket === lifecycle;
+        const authorizePairing = () => livePairing() && observeOwnership() && livePairing();
+        peer = makePeer({ directory: path.join(root, 'peer'), host: '0.0.0.0', port: 0, runtime, authorizePairing,
+          takeLanPairing: (id, address) => authorizePairing() ? discovery?.takeIncoming(id, address) ?? null : null,
+          takeLanCode: (id, address, localAddress, localPort) => authorizePairing()
+            ? discovery?.takeCodeIncoming?.(id, address, localAddress, localPort) ?? null : null,
           authorizeOwner: (authorization, purpose) => typeof authorization === 'function'
             && (readinessRetirements.has(authorization) ? purpose === 'retire-readiness' : !closed) && authorization() === true });
         assertStart();
@@ -355,7 +370,7 @@ export function createAgentOnlyController({ ctx, defineTool, createUserMessage, 
         // fictitious startup failure or a second close of its active barrier.
         if (['AGENT_START_RETIRED', 'AGENT_CONTROLLER_CLOSED'].includes(code(error))
           && (closed || stopping || ticket !== lifecycle)) throw error;
-        const rootCause = failures.capture(error, { stage: startupStage,
+        const rootCause = failures.capture(error, { stage: ownershipStartupStage(error, startupStage),
           origin: ['ownership-open', 'product-owner', 'runtime-started'].includes(startupStage) ? 'ownership' : 'controller', lifecycle: 'start' });
         phase = 'failed'; errorCode = code(error);
         if (runtimeOpened) { try { await runtime.fail(rootCause?.code ?? 'AGENT_OPERATION_FAILED', startupStage); } catch {} }
@@ -584,6 +599,21 @@ export function createAgentOnlyController({ ctx, defineTool, createUserMessage, 
       return value;
     } catch (error) { checkOwnerData(captured, assert); throw error; }
   }
+  function openDiscovery(ticket, transport) {
+    const current = () => observeOwnership() && !closed && phase === 'running' && ticket === lifecycle && peer === transport;
+    if (!discovery) discovery = makeDiscovery({ interfaces: readInterfaces,
+      canOfferCode: () => current() && transport.snapshot().pairingAvailable === true,
+      getAdvertisement() {
+        if (!current()) return null;
+        const info = transport.snapshot();
+        if (info.listening !== true || !UUID.test(info.deviceId || '') || !Number.isInteger(info.port) || info.port < 1 || info.port > 65535) return null;
+        const name = String(machineName()).replace(/[\u0000-\u001f\u007f]/gu, '').trim().slice(0, 64) || 'Computer';
+        const detected = machinePlatform();
+        return { deviceId: info.deviceId, name, platform: ['darwin', 'win32', 'linux'].includes(detected) ? detected : 'unknown',
+          version: manifest.version, port: info.port };
+      } });
+    return discovery;
+  }
   async function ownerAction(action, payload, assert, bindSignal) {
     assertOpen(assert);
     if (OWNER_DATA_ACTIONS.has(action)) return ownerDataAction(action, payload, assert);
@@ -591,8 +621,12 @@ export function createAgentOnlyController({ ctx, defineTool, createUserMessage, 
       const view = snapshot(payload.sessionId, undefined, undefined, assert);
       // Reading status never starts discovery. An explicitly opened listener
       // can add a candidate after the original scan has returned.
-      return view.phase === 'running' && observeOwnership() && discovery
-        ? { ...view, discovery: { protocol: 'agent-lan-discovery-v1', candidates: discovery.snapshot() } } : view;
+      const engine = view.phase === 'running' && observeOwnership() ? discovery : null;
+      const pairCode = payload.codeScope === pairingCodeScope && UUID.test(payload.codeId || '')
+        ? { id: payload.codeId, state: engine?.codeStatus({ sessionId: payload.sessionId, id: payload.codeId }) ?? 'retired' } : null;
+      return { ...view,
+        ...(engine ? { discovery: { protocol: 'agent-lan-discovery-v1', candidates: engine.snapshot() } } : {}),
+        ...(pairCode ? { pairingCodeStatus: pairCode } : {}) };
     }
     if (action === 'start') { await start(assert); assertOpen(assert); assertRuntimeAuthority(); return snapshot(payload.sessionId, undefined, undefined, assert); }
     if (action === 'stop') {
@@ -639,20 +673,56 @@ export function createAgentOnlyController({ ctx, defineTool, createUserMessage, 
       if (phase !== 'running' || !peer || peer.snapshot().listening !== true) throw failure('AGENT_NOT_STARTED');
       assertLiveOwner();
       const ticket = lifecycle, transport = peer;
-      if (!discovery) discovery = makeDiscovery({ interfaces: readInterfaces, getAdvertisement() {
-        if (!observeOwnership() || closed || phase !== 'running' || ticket !== lifecycle || peer !== transport) return null;
-        const info = transport.snapshot();
-        if (info.listening !== true || !UUID.test(info.deviceId || '') || !Number.isInteger(info.port) || info.port < 1 || info.port > 65535) return null;
-        const name = String(machineName()).replace(/[\u0000-\u001f\u007f]/gu, '').trim().slice(0, 64) || 'Computer';
-        const detected = machinePlatform();
-        return { deviceId: info.deviceId, name, platform: ['darwin', 'win32', 'linux'].includes(detected) ? detected : 'unknown',
-          version: manifest.version, port: info.port };
-      } });
-      const engine = discovery, candidates = await engine.discover({ signal: bindSignal });
+      const engine = openDiscovery(ticket, transport), candidates = await engine.discover({ signal: bindSignal });
       assertLiveOwner();
       if (ticket !== lifecycle || peer !== transport || discovery !== engine || phase !== 'running') throw failure('AGENT_QUERY_RETIRED');
       return { ...snapshot(payload.sessionId, undefined, undefined, assert),
         discovery: { protocol: 'agent-lan-discovery-v1', candidates } };
+    }
+    if (action === 'cancelPairCode' || action === 'generatePairCode') {
+      if (payload.codeScope !== undefined && payload.codeScope !== pairingCodeScope) throw failure('AGENT_QUERY_RETIRED');
+      const time = Date.now(), key = `${payload.sessionId}:${payload.codeId}`;
+      for (const [id, until] of codeRequests) if (until <= time) codeRequests.delete(id);
+      if (action === 'cancelPairCode') {
+        // Cancellation may reach the Host before the earlier generate request.
+        // Keep the exact request retired for the full remaining admission window.
+        if (phase === 'running' && observeOwnership()) discovery?.cancelCode({ sessionId: payload.sessionId, id: payload.codeId });
+        if (codeRequests.size >= MAX_CODE_REQUESTS && !codeRequests.has(key)) throw failure('AGENT_LAN_CODE_PENDING');
+        codeRequests.set(key, time + CODE_REQUEST_MS);
+        return snapshot(payload.sessionId, undefined, undefined, assert);
+      }
+      if (payload.requestedAt > time || payload.requestedAt + CODE_REQUEST_MS <= time || codeRequests.has(key)) {
+        throw failure('AGENT_LAN_CODE_ABORTED');
+      }
+      if (codeRequests.size >= MAX_CODE_REQUESTS) throw failure('AGENT_LAN_CODE_PENDING');
+      codeRequests.set(key, payload.requestedAt + CODE_REQUEST_MS);
+    }
+    if (action === 'generatePairCode' || action === 'connectPairCode') {
+      assertLiveOwner();
+      if (phase !== 'running' || !peer || peer.snapshot().listening !== true) throw failure('AGENT_NOT_STARTED');
+      if (peer.snapshot().pairingAvailable !== true) throw failure('AGENT_PAIR_ALREADY_PRESENT');
+      const ticket = lifecycle, transport = peer, engine = openDiscovery(ticket, transport);
+      const authority = () => {
+        assertLiveOwner();
+        return ticket === lifecycle && peer === transport && discovery === engine && phase === 'running';
+      };
+      if (action === 'generatePairCode') {
+        const pairingCode = await engine.generateCode({ sessionId: payload.sessionId, id: payload.codeId,
+          deadline: payload.requestedAt + CODE_REQUEST_MS, authority, signal: bindSignal });
+        try {
+          if (!authority() || bindSignal?.aborted) throw failure('AGENT_QUERY_RETIRED');
+          return { ...snapshot(payload.sessionId, undefined, undefined, assert), pairingCode };
+        } catch (error) {
+          engine.cancelCode({ sessionId: payload.sessionId, id: pairingCode.id }); throw error;
+        }
+      }
+      const matched = await engine.connectCode({ code: payload.code, authority, signal: bindSignal });
+      try {
+        if (!authority() || bindSignal?.aborted) throw failure('AGENT_QUERY_RETIRED');
+        await transport.connectLanCandidate(matched, authority, bindSignal);
+        if (!authority()) throw failure('AGENT_QUERY_RETIRED');
+        return snapshot(payload.sessionId, undefined, undefined, assert);
+      } finally { matched.credential.key.fill(0); }
     }
     if (action === 'connectCandidate') {
       if (phase !== 'running' || !peer || !discovery) throw failure('AGENT_LAN_CANDIDATE_STALE');
@@ -942,12 +1012,13 @@ export function createAgentOnlyController({ ctx, defineTool, createUserMessage, 
 const ACTION_KEYS = Object.freeze({ status: [], communicationCheck: ['confirm', 'nonce'], discover: ['confirm'], feedbackPreview: ['confirm', 'category', 'note'], start: ['confirm'], stop: ['confirm'], bind: ['confirm', 'operationId'],
   query: ['operationId'], invite: ['confirm'], connect: ['confirm', 'invitation', 'host', 'port'],
   connectCandidate: ['confirm', 'candidateId', 'deviceId', 'host', 'port'], updateEndpoint: ['pairingId', 'host', 'port', 'confirm'],
+  generatePairCode: ['confirm', 'codeId', 'requestedAt'], connectPairCode: ['confirm', 'code'], cancelPairCode: ['confirm', 'codeId'],
   approve: ['confirm', 'pairingId'], reject: ['confirm', 'pairingId'], forget: ['confirm', 'pairingId'],
   history: ['beforeSeq', 'limit'], replyPolicy: [], setReplyPolicy: ['confirm', 'mode', 'expectedRevision', 'pairingId'],
   approveReply: ['confirm', 'messageId', 'expectedRevision'], denyReply: ['confirm', 'messageId', 'expectedRevision'],
   clearHistory: ['confirm', 'throughSeq', 'pairingId'] });
-export function createAgentOnlyRpcHandler(ctx, connection, controller, resolveContext) {
-  const owner = peer => peer?.principal?.kind === 'owner' && peer === connection.browserPeer && connection.allowsRemoteAuthorities !== true;
+export function createAgentOnlyRpcHandler(ctx, connection, controller, resolveContext, isBrowser = peer => peer === connection.browserPeer) {
+  const owner = peer => peer?.principal?.kind === 'owner' && isBrowser(peer) && connection.allowsRemoteAuthorities !== true;
   return async (method, request, signal, peer) => {
     try {
       if (!owner(peer)) throw failure('FORBIDDEN');
@@ -956,13 +1027,21 @@ export function createAgentOnlyRpcHandler(ctx, connection, controller, resolveCo
       const { action, payload: raw } = request;
       if (typeof action !== 'string' || !Object.hasOwn(ACTION_KEYS, action)) throw failure('INVALID_INPUT');
       const joiningStop = action === 'stop' && raw && typeof raw === 'object' && !types.isProxy(raw) && Object.hasOwn(raw, 'stopId');
-      const keys = ['sessionId', ...ACTION_KEYS[action], ...(joiningStop ? ['stopId'] : [])]; record(raw, keys);
+      const codeScopeSupplied = ['status', 'generatePairCode', 'cancelPairCode'].includes(action) && raw && typeof raw === 'object'
+        && !types.isProxy(raw) && Object.hasOwn(raw, 'codeScope');
+      const keys = ['sessionId', ...ACTION_KEYS[action], ...(joiningStop ? ['stopId'] : []),
+        ...(codeScopeSupplied ? action === 'status' ? ['codeScope', 'codeId'] : ['codeScope'] : [])];
+      record(raw, keys);
       const payload = Object.freeze(Object.fromEntries(keys.map(key => [key, Object.getOwnPropertyDescriptor(raw, key).value])));
       if (typeof payload.sessionId !== 'string' || !SESSION.test(payload.sessionId) || (Object.hasOwn(payload, 'confirm') && payload.confirm !== true)
         || (joiningStop && (typeof payload.stopId !== 'string' || !UUID.test(payload.stopId)))
         || (Object.hasOwn(payload, 'operationId') && (typeof payload.operationId !== 'string' || !UUID.test(payload.operationId)))
         || (Object.hasOwn(payload, 'pairingId') && (typeof payload.pairingId !== 'string' || !UUID.test(payload.pairingId)))
         || (action === 'communicationCheck' && (typeof payload.nonce !== 'string' || !UUID.test(payload.nonce)))
+        || (action === 'connectPairCode' && (typeof payload.code !== 'string' || !/^[0-9]{6}$(?![\s\S])/u.test(payload.code)))
+        || (Object.hasOwn(payload, 'codeScope') && (typeof payload.codeScope !== 'string' || !UUID.test(payload.codeScope)))
+        || (Object.hasOwn(payload, 'codeId') && (typeof payload.codeId !== 'string' || !UUID.test(payload.codeId)))
+        || (action === 'generatePairCode' && (!Number.isSafeInteger(payload.requestedAt) || payload.requestedAt < 1))
         || (action === 'feedbackPreview' && (!['in-use', 'blocked', 'suggestion'].includes(payload.category)
           || typeof payload.note !== 'string' || Buffer.byteLength(payload.note) > 4096))
         || (action === 'history' && ((payload.beforeSeq !== null && (!Number.isSafeInteger(payload.beforeSeq) || payload.beforeSeq < 1))
@@ -984,11 +1063,12 @@ export function createAgentOnlyRpcHandler(ctx, connection, controller, resolveCo
         || agent?.id === payload.sessionId && session?.id === payload.sessionId && agent.session === session
           && ctx.agents?.get(payload.sessionId) === agent && ctx.sessions?.get(payload.sessionId) === session);
       if (!current() || signal?.aborted) throw failure('INVALID_CONTEXT');
-      const observation = joiningStop || ['status', 'query', 'history', 'replyPolicy', 'communicationCheck', 'discover', 'connectCandidate', 'feedbackPreview'].includes(action);
+      const codeAction = ['generatePairCode', 'connectPairCode', 'cancelPairCode'].includes(action);
+      const observation = joiningStop || codeAction || ['status', 'query', 'history', 'replyPolicy', 'communicationCheck', 'discover', 'connectCandidate', 'feedbackPreview'].includes(action);
       const valid = await resolveContext(ctx, payload.sessionId, { ...(binding ? {} : { signal }), observation, assertCurrent: current });
       const assert = () => current() && valid(); check(assert);
       if (signal?.aborted) throw failure('INVALID_CONTEXT');
-      const value = await controller.ownerAction(action, payload, assert, binding || ['updateEndpoint', 'communicationCheck', 'discover', 'connectCandidate'].includes(action) ? signal : undefined); check(assert);
+      const value = await controller.ownerAction(action, payload, assert, binding || codeAction || ['updateEndpoint', 'communicationCheck', 'discover', 'connectCandidate'].includes(action) ? signal : undefined); check(assert);
       if (signal?.aborted) throw failure('INVALID_CONTEXT');
       return { ok: true, value };
     } catch (error) {

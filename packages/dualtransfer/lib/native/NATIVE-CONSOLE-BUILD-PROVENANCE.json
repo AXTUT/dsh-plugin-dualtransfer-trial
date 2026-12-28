@@ -2,9 +2,9 @@
   "protocol": "dsh-owner-native-build-v1",
   "source": {
     "path": "lib/native/owner-windows.ps1",
-    "sha256": "7ebbe0963424b6f7a2f4afe37c41afde96a7bf1ea69f3df96118bccbcc14d7ae",
-    "canonicalCSharpSha256": "a5b4fd689a3dc9b70cbf403a13937bc2cc3571a1810c65243bb3f3a6dcdec872",
-    "consoleHostCSharpSha256": "71ee3fbd36ed694a247cef1aaf2ecff947d1cbe7f8f958e3c97532fe247afa58",
+    "sha256": "eef170fef93b844b9b0724549da3ccfbfae841abd47fffa1995275c0b2525fb7",
+    "canonicalCSharpSha256": "7b4c73d0783cec9d247aea0bd68af348e415d62f8826c5bdb3b9610923374eb9",
+    "consoleHostCSharpSha256": "647184eb945973e1b1f23e4c10678c06626bd91616251c12a6eabfd94d90726a",
     "extraction": "two-exact-named-powershell-single-quoted-here-strings"
   },
   "windows": {
@@ -13,8 +13,8 @@
     "architecture": "x64",
     "kind": "console-executable",
     "entryPoint": "DSHOwnerNative.ConsoleHost",
-    "bytes": 33280,
-    "sha256": "1b89d6ffbccc58c8c9465edd2d650c0c50afb0a5d082e4acdcde38754d6576e2",
+    "bytes": 35840,
+    "sha256": "0471c2cecca04437e361fd50d977a6d27797e2955c66a13dbc56a81139a6099e",
     "status": "compiled-not-windows-executed",
     "compiler": {
       "kind": "Roslyn-csc",

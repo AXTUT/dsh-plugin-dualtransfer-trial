@@ -55,16 +55,21 @@ function load(file, deviceId, sessionId) {
   return data;
 }
 
-export function sessionHistoryPage({ directory, deviceId, sessionId, beforeSeq, limit, recordingError = null }) {
+export function sessionHistoryPage({ directory, deviceId, sessionId, beforeSeq, limit, recordingError = null, otherDeviceId }) {
+  if (otherDeviceId !== undefined && otherDeviceId !== null && !uuid(otherDeviceId)) fail('INVALID_INPUT');
+  const byDevice = otherDeviceId !== undefined;
   const base = { protocol: 'dualtransfer-session-history-v1', deviceId, sessionId, available: directory !== null,
-    items: [], hasMore: false, nextBeforeSeq: null, limited: false, recordingError };
+    items: [], hasMore: false, nextBeforeSeq: null, limited: false, recordingError,
+    ...(byDevice ? { otherDeviceId, devices: [] } : {}) };
   if (directory === null) return base;
   if (!(beforeSeq === null || positive(beforeSeq)) || !positive(limit) || limit > 20) fail('INVALID_INPUT');
   try {
     const saved = load(fileFor(directory, deviceId, sessionId), deviceId, sessionId);
+    const otherDevice = row => (row.direction === 'in' ? row.source : row.target).deviceId;
+    if (byDevice) base.devices = [...new Set(saved.items.map(otherDevice))];
     let size = 0;
     for (const { key: _key, ...row } of saved.items) {
-      if (beforeSeq !== null && row.seq >= beforeSeq) continue;
+      if (otherDeviceId && otherDevice(row) !== otherDeviceId || beforeSeq !== null && row.seq >= beforeSeq) continue;
       const rowBytes = bytes(row);
       if (base.items.length >= limit || size + rowBytes > PAGE_BYTES) { base.hasMore = true; break; }
       base.items.push(row); size += rowBytes;

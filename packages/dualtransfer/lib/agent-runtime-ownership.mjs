@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
-import { types } from 'node:util';
+import { isDeepStrictEqual, types } from 'node:util';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as native from './agent-owner-platform.mjs';
@@ -27,11 +27,16 @@ const JOURNAL = 'journal.jsonl';
 const BROKER = fileURLToPath(new URL('./agent-owner-file-op.mjs', import.meta.url));
 const REGISTRY = Symbol.for('dsh.dualtransfer.runtime-owner-set.v2');
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const FIXED = ['owner.lock', 'peer/identity/peer-identity.owner.lock',
-  'provider/agent-node-provider.owner.lock', 'provider/messages/agent-message-store.owner.lock',
-  'host/agent-host-owner.lock', 'provider/client.json'];
+const STARTUP_CLIENT = 'provider/client.json';
+const STARTUP_OWNERS = ['owner.lock', 'peer/identity/peer-identity.owner.lock',
+  'provider/agent-node-provider.owner.lock', 'provider/messages/agent-message-store.owner.lock'];
+const FIXED = [...STARTUP_OWNERS, 'host/agent-host-owner.lock', STARTUP_CLIENT];
 const CONTROLLER_STOP_STAGES = new Set(['controller-stop', 'host-dispose', 'host-retire', 'core-close',
   'transport-stop', 'provider-drain', 'provider-stop', 'store-close', 'identity-close']);
+const coreBindingId = name => typeof name === 'string'
+  ? /^host\/binding-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/core\/owner\.lock$(?![\s\S])/.exec(name)?.[1] : undefined;
+const windowsFileTime = value => typeof value === 'string' && /^[1-9][0-9]{0,19}$(?![\s\S])/.test(value)
+  && BigInt(value) <= 0xffffffffffffffffn;
 const DIRECTORIES = ['', 'peer', 'peer/identity', 'provider', 'provider/messages', 'host', CONTROL];
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const bytesOf = value => Buffer.from(JSON.stringify(value) + '\n');
@@ -633,12 +638,31 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
   }
   async function loadJournal({ initialize = false } = {}) {
     const control = path.join(root, CONTROL);
+    let previous, clientIntent = null, coreRelease = null;
     journalStore = createOwnerJournal({
       rootId: bootstrap.rootId, parentIdentity: directories.get(control).identity, validateState,
       bootstrapSha256: bootstrap.sha256,
       physicalIdentity: expected => rootStore ? rootStore.physicalIdentity(expected) : expected,
       rootMarkerName: () => rootStore?.markerName() ?? null,
-      validateRecord: (record, checkpoint, prefix) => rootStore?.record(record, checkpoint, prefix),
+      validateRecord(record, checkpoint, prefix) {
+        rootStore?.record(record, checkpoint, prefix);
+        if (process.platform !== 'win32') return;
+        const candidate = record.state;
+        // Keep the existing claim rule across transport-only checkpoints. A
+        // release must be the actual tip: a subsequent checkpoint can be the
+        // only published part of a second, interrupted recovery.
+        if (checkpoint) coreRelease = null;
+        else {
+          const client = record.event === 'claim-intent' && candidate.phase === 'starting' && candidate.pending?.path === STARTUP_CLIENT;
+          const core = record.event === 'release-intent' && candidate.phase === 'quiescing' && coreBindingId(candidate.pending?.path);
+          const intent = (client || core) && previous?.pending === null
+            && isDeepStrictEqual({ ...candidate, pending: null }, previous)
+            ? { sequence: record.sequence, hash: record.hash } : null;
+          clientIntent = client ? intent : null;
+          coreRelease = core ? intent : null;
+        }
+        previous = candidate;
+      },
       effect() { effects = true; },
       listNames() { assertCapability(true); return fs.readdirSync(control); },
       inspectFile(name, expected, expectedHash, retainHandle) {
@@ -679,29 +703,54 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
     journal = loaded.journal; state = loaded.state;
     // Eligibility applies only to the complete committed chain's FINAL tip.
     // Interior checkpoints may contain pending/barriers resolved downstream.
+    const pending = state.pending, owner = state.owner;
+    const startup = clientIntent && state.phase === 'starting' && rootStore.hash() && state.barriers?.length === 0
+      && object(pending) && Object.keys(pending).length === 4 && pending.kind === 'claim' && pending.path === STARTUP_CLIENT
+      && typeof pending.leaseId === 'string' && UUID.test(pending.leaseId)
+      && typeof pending.sha256 === 'string' && /^[0-9a-f]{64}$/.test(pending.sha256)
+      && owner?.platform === 'win32' && windowsFileTime(owner.birth);
+    const member = coreRelease && object(pending) && Object.hasOwn(state.entries, pending.path) ? state.entries[pending.path] : null;
+    const release = member?.role === 'binding-core' && member.released === false
+      && Object.keys(pending).length === 3 && pending.kind === 'release'
+      && typeof pending.leaseId === 'string' && pending.leaseId === member.leaseId
+      && typeof state.runId === 'string' && member.runId === state.runId && isDeepStrictEqual(member.owner, owner)
+      && owner?.platform === 'win32' && windowsFileTime(owner.birth)
+      && interruptedControllerStop(pending);
     if (!Array.isArray(state.barriers) || (state.pending !== null
       || state.barriers.length || !['stopped', 'running'].includes(state.phase))
-      && !interruptedControllerStop() && !readOnlyHostFailure()) throw refusal('OWNER_RECOVERY_INCOMPLETE');
+      && !startup && !release && !interruptedControllerStop() && !readOnlyHostFailure()) {
+      const error = refusal('OWNER_RECOVERY_INCOMPLETE');
+      if (process.platform === 'win32' && state.phase === 'recovering' && rootStore.hash()
+        && pending?.kind === 'recover' && pending.members?.[0] === STARTUP_CLIENT
+        && pending.startupClaim?.kind === 'claim' && pending.startupClaim.path === STARTUP_CLIENT) error.stage = 'startup-recovery';
+      throw error;
+    }
+    return { startup: startup ? { ...clientIntent, ...pending } : null,
+      stopRelease: release ? { ...coreRelease, ...pending } : null };
   }
-  function interruptedControllerStop() {
+  function interruptedControllerStop(release = null) {
     // Classify a committed shutdown checkpoint, not just the last stage name
     // or a particular number of closing sessions. The owner is proven in open().
-    if (state.phase !== 'quiescing' || state.pending !== null || !rootStore.hash()
+    if (state.phase !== 'quiescing' || state.pending !== release || !rootStore.hash()
       || !UUID.test(state.runId ?? '') || !state.owner || !Array.isArray(state.barriers)) return false;
-    const tokens = new Set(); let controllers = 0;
+    const tokens = new Set(); let controllers = 0, closingCore = false;
     for (const barrier of state.barriers) {
       if (!object(barrier) || Object.keys(barrier).length !== 2 || !CONTROLLER_STOP_STAGES.has(barrier.stage)
+        || (release !== null && typeof barrier.token !== 'string')
         || !UUID.test(barrier.token ?? '') || tokens.has(barrier.token)) return false;
       tokens.add(barrier.token);
       if (barrier.stage === 'controller-stop') controllers += 1;
+      if (barrier.stage === 'core-close') closingCore = true;
     }
-    return controllers === 1;
+    return controllers === 1 && (release === null || closingCore);
   }
-  function validateInterruptedControllerStop(active) {
+  function validateInterruptedControllerStop(active, stopRelease, validateCore) {
     // Current, non-grant owner records only. Existing grant transitions have
     // their own proof protocol; this path neither adopts nor edits them.
+    if (stopRelease && (!active.includes(stopRelease.path) || !active.includes(STARTUP_CLIENT)
+      || STARTUP_OWNERS.some(name => !active.includes(name)))) throw refusal('OWNER_RECOVERY_INCOMPLETE');
     const cores = active.filter(name => !FIXED.includes(name)).map(name => {
-      const [, bindingId] = /^host\/binding-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/core\/owner\.lock$/.exec(name) ?? [];
+      const bindingId = coreBindingId(name);
       if (!bindingId) throw refusal('OWNER_RECOVERY_INCOMPLETE');
       return { bindingId, layout: bindingResourcePaths({ bindingId }) };
     });
@@ -712,19 +761,43 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
       let value;
       try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(proof.raw)); }
       catch { throw refusal('OWNER_BINDING_STATE_UNKNOWN'); }
+      if (stopRelease) {
+        if (!object(value)) throw refusal('OWNER_BINDING_STATE_UNKNOWN');
+        rootStore.physicalIdentity(proof.identity);
+      }
       proofs.push({ file, identity: proof.identity, sha256: proof.sha256 });
       return value;
     };
+    const present = name => {
+      const file = path.join(root, name), found = exists(file);
+      if (!found && stopRelease) proofs.push({ file, missing: true });
+      return found;
+    };
+    const bookRows = (book, current) => {
+      if (book === null) return [];
+      if (!object(book) || !(current ? book.schema === 2 : [1, 2, 3].includes(book.schema))
+        || book.kind !== 'agent-host-v1' || book.blocked !== false || !Array.isArray(book.records) || book.records.length > MEMBER_LIMIT
+        || book.records.some(row => !object(row) || row.state === 'preparing' || !Number.isSafeInteger(row.revision) || row.revision < 1
+          || stopRelease && (typeof row.bindingId !== 'string' || !UUID.test(row.bindingId))))
+        throw refusal('OWNER_BINDING_STATE_UNCERTAIN');
+      return book.records;
+    };
     const currentName = 'host/agent-host-bindings-current.json', legacyName = 'host/agent-host-bindings.json';
-    const current = exists(path.join(root, currentName));
+    const current = present(currentName);
     const book = current ? read(currentName, 128 * 1024)
-      : exists(path.join(root, legacyName)) ? read(legacyName, 128 * 1024) : null;
-    const rows = book === null ? [] : book.records;
+      : present(legacyName) ? read(legacyName, 128 * 1024) : null;
+    const rows = bookRows(book, current);
     const session = /^session-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-    if (book !== null && (!object(book) || !(current ? book.schema === 2 : [1, 2, 3].includes(book.schema))
-      || book.kind !== 'agent-host-v1' || book.blocked !== false || !Array.isArray(rows) || rows.length > MEMBER_LIMIT
-      || rows.some(row => !object(row) || row.state === 'preparing' || !Number.isSafeInteger(row.revision) || row.revision < 1)))
-      throw refusal('OWNER_BINDING_STATE_UNCERTAIN');
+    if (stopRelease) {
+      const archived = current && present(legacyName) ? bookRows(read(legacyName, 128 * 1024), false) : [];
+      const renewalName = 'host/channel-renewals-v1.json';
+      const renewal = present(renewalName) ? normalizeExistingBindingLedger(read(renewalName, 128 * 1024), bootstrap.rootId) : null;
+      if (book?.resumeIntent || Boolean(renewal) !== Boolean(recordedEntry(CHANNEL_RENEWAL_OWNER))
+        || (renewal && renewal.grants.at(-1).phase !== 'stopped')
+        || cores.some(({ bindingId }) => archived.some(row => row.bindingId === bindingId)
+          || renewal?.grants.some(grant => [grant.originalHostBindingId, grant.originalSessionBindingId].includes(bindingId))))
+        throw refusal('OWNER_BINDING_STATE_UNCERTAIN');
+    }
     const revision = book === null || book.schema === 1 ? Math.max(0, ...rows.map(row => row.revision)) : book.revisionTail;
     const tail = rows.filter(row => row.revision === revision);
     if (!Number.isSafeInteger(revision) || revision < 0 || rows.some(row => row.revision > revision)
@@ -734,19 +807,29 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
       const core = read(`${layout.coreDirectory}/journal.json`, CORE_LIMIT);
       if (core?.schema !== 1 || !UUID.test(core.generation ?? '') || !session.test(core.binding?.sessionId ?? ''))
         throw refusal('OWNER_BINDING_STATE_UNCERTAIN');
+      if (stopRelease) {
+        if (typeof core.generation !== 'string' || typeof core.binding.sessionId !== 'string')
+          throw refusal('OWNER_BINDING_STATE_UNCERTAIN');
+        try { validateCore(core, core.binding); } catch { throw refusal('OWNER_BINDING_STATE_UNCERTAIN'); }
+      }
       if (record?.bindingId !== bindingId) {
         // Ordinary per-session inboxes have revision 1 and no transport cursor.
         // Never treat a mis-matched Host-bound Core as a disposable inbox.
-        if (rows.some(row => row.bindingId === bindingId) || exists(path.join(root, layout.cursor)) || core.binding.revision !== 1)
+        if (rows.some(row => row.bindingId === bindingId) || present(layout.cursor) || core.binding.revision !== 1)
           throw refusal('OWNER_BINDING_STATE_UNCERTAIN');
         continue;
       }
+      if (stopRelease && rows.filter(row => row.bindingId === bindingId).length !== 1)
+        throw refusal('OWNER_BINDING_STATE_UNCERTAIN');
       if (!active.includes('host/agent-host-owner.lock') || !['committed', 'retired'].includes(record.state) || record.errorCode !== null
         || !UUID.test(record.operationId ?? '') || !/^[0-9a-f]{64}$/.test(record.localTargetToken ?? '')
         || core.binding.sessionId !== record.sessionId || core.binding.revision !== record.revision) throw refusal('OWNER_BINDING_STATE_UNCERTAIN');
       const cursor = read(layout.cursor, 64 * 1024);
       if (cursor?.schema !== 1 || cursor.bindingId !== bindingId || cursor.bindingRevision !== record.revision
-        || !Number.isSafeInteger(cursor.cursor) || cursor.cursor < 0) throw refusal('OWNER_BINDING_STATE_UNCERTAIN');
+        || !Number.isSafeInteger(cursor.cursor) || cursor.cursor < 0
+        || (stopRelease && (typeof cursor.epoch !== 'string'
+          || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(cursor.epoch))))
+        throw refusal('OWNER_BINDING_STATE_UNCERTAIN');
     }
     assertCapability();
     return proofs;
@@ -823,7 +906,38 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
       { file: bookFile, identity: book.identity, sha256: book.sha256 },
     ];
   }
-  async function validateMembers(readOnlyHost) {
+  function inspectWindowsRecoveryMember(name, expected, hash, length) {
+    const file = path.join(root, name);
+    const proof = inspect(file, expected, hash);
+    const actual = rootStore.physicalIdentity(proof.identity), held = heldFiles.get(file);
+    if ((expected && !historicalSame(actual, expected)) || (hash && proof.sha256 !== hash)
+      || (length !== undefined && proof.bytes !== length) || !held || !historicalSame(held.identity, actual))
+      throw refusal('OWNER_RECOVERY_INCOMPLETE');
+    const pinned = fs.fstatSync(held.fd, { bigint: true });
+    checkPrivate(pinned);
+    if (!same(triple(pinned), { dev: actual.nodeDev, ino: actual.nodeIno, birth: actual.nodeBirth }))
+      throw refusal('OWNER_FD_IDENTITY_MISMATCH');
+    return { ...proof, identity: actual };
+  }
+  function inspectStartupClient(intent) {
+    const old = state.entries[STARTUP_CLIENT];
+    const parent = rootStore.physicalIdentity(state.parents.provider);
+    if (!historicalSame(directories.get(path.join(root, 'provider'))?.identity, parent) || (old && !historicalSame(old.parent, parent)))
+      throw refusal('OWNER_MEMBER_PARENT_CHANGED');
+    const proof = inspectWindowsRecoveryMember(STARTUP_CLIENT, old?.identity, intent.sha256);
+    let data;
+    if (proof.bytes <= 0 || proof.bytes > 256) throw refusal('OWNER_RECOVERY_INCOMPLETE');
+    try { data = JSON.parse(proof.raw.toString('utf8')); } catch { throw refusal('OWNER_RECOVERY_INCOMPLETE'); }
+    const port = typeof data?.url === 'string' ? /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(data.url) : null;
+    if (!port || Number(port[1]) > 65535 || typeof data.token !== 'string' || !/^[a-f0-9]{64}$/.test(data.token)
+      || !bytesOf({ url: data.url, token: data.token }).equals(proof.raw)) throw refusal('OWNER_RECOVERY_INCOMPLETE');
+    // The crash record did not commit a lease. This evidence is only for
+    // backing up and retiring the file, never for exposing the credentials.
+    return { path: STARTUP_CLIENT, role: STARTUP_CLIENT, leaseId: intent.leaseId, runId: state.runId, owner: state.owner,
+      parent, identity: proof.identity, sha256: proof.sha256, bytes: proof.bytes, released: false,
+      providerLeaseId: state.entries['provider/agent-node-provider.owner.lock'].leaseId };
+  }
+  async function validateMembers(readOnlyHost, startup = null, stopRelease = null) {
     const parents = new Map(Object.entries(state.parents));
     // A reclaimed member can still depend on parents recorded in retirement.
     // Re-pin only its recorded ancestor chain, not unrelated retired directories.
@@ -843,15 +957,28 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
     })));
     const found = scanMembers();
     const names = Object.keys(state.entries);
+    if (startup && !Object.hasOwn(state.entries, STARTUP_CLIENT)) {
+      // First creation adds exactly one native-proven leaf. An archived-only
+      // client or any other unrecorded member is not this transaction.
+      if (recordedEntry(STARTUP_CLIENT) || !memberSlotAvailable(STARTUP_CLIENT) || !found.delete(STARTUP_CLIENT))
+        throw refusal('OWNER_RECOVERY_INCOMPLETE');
+    }
     if (found.size !== names.length || names.some(name => !found.has(name))) throw refusal('OWNER_SET_MISMATCH');
     const active = names.filter(name => !state.entries[name].released);
+    if (startup && (active.length !== STARTUP_OWNERS.length || STARTUP_OWNERS.some(name => !active.includes(name))))
+      throw refusal('OWNER_RECOVERY_INCOMPLETE');
     if (state.phase === 'stopped' && active.length) throw refusal('OWNER_STOPPED_WITH_OWNERS');
     if ((state.phase === 'running' || readOnlyHost) && FIXED.filter(name => name !== 'host/agent-host-owner.lock')
       .some(name => !active.includes(name))) throw refusal('OWNER_RUNNING_SET_INCOMPLETE');
     for (const name of names) {
       const entry = state.entries[name];
       if (!historicalSame(directories.get(path.dirname(path.join(root, name)))?.identity, entry.parent)) throw refusal('OWNER_MEMBER_PARENT_CHANGED');
-      inspect(path.join(root, name), entry.identity, entry.sha256);
+      if (startup && name === STARTUP_CLIENT) {
+        if (!entry.released || entry.role !== STARTUP_CLIENT) throw refusal('OWNER_RECOVERY_INCOMPLETE');
+        continue; // The separately proven client has replaced this exact tombstone in place.
+      }
+      if (startup || stopRelease) inspectWindowsRecoveryMember(name, entry.identity, entry.sha256, entry.bytes);
+      else inspect(path.join(root, name), entry.identity, entry.sha256);
       if (!entry.released && (entry.runId !== state.runId || JSON.stringify(entry.owner) !== JSON.stringify(state.owner))) throw refusal('OWNER_MEMBER_INSTANCE_MISMATCH');
     }
     const client = state.entries['provider/client.json'];
@@ -909,6 +1036,7 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
   }
   async function open() {
     if (opened || closed || revoked) throw refusal('OWNER_OPEN_STATE');
+    let startup, stopRelease;
     try {
       identity = platform.currentProcessIdentity();
       if (!['darwin', 'win32'].includes(process.platform) || identity.pid !== process.pid) throw refusal('OWNER_PLATFORM_UNSUPPORTED');
@@ -974,14 +1102,16 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
       });
       rootStore.load();
       rootInitializing = createdBootstrap;
-      try { await loadJournal({ initialize: createdBootstrap }); }
+      try { ({ startup, stopRelease } = await loadJournal({ initialize: createdBootstrap }) ?? {}); }
       finally { rootInitializing = false; }
       rootStore?.finish(journalStore.boundary());
-      const interruptedStop = interruptedControllerStop();
+      const interruptedStop = stopRelease || interruptedControllerStop();
       // Keep the stricter old check for its already-released Host shape. The
       // same three stage names also occur earlier while the Host is still live.
       const readOnlyHost = readOnlyHostFailure() && (!interruptedStop || state.entries['host/agent-host-owner.lock']?.released === true);
-      const active = await validateMembers(readOnlyHost);
+      const active = await validateMembers(readOnlyHost, startup, stopRelease);
+      const startupClient = startup ? inspectStartupClient(startup) : null;
+      const strictRecovery = Boolean(startupClient || stopRelease);
       // A same-boot old broker can still own the old dev-derived namespace.
       // Check it before converting RAM state; never replace the current IO key.
       const oldScope = state.owner?.guardScope ?? bootstrap.guardScope;
@@ -993,7 +1123,35 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
       }
       let reusedOwner = null;
       const isReuse = evidence => evidence.state === 'reused' && evidence.code === 'OWNER_PROCESS_REUSED';
-      if (interruptedStop || active.length || (process.platform === 'win32' && state.owner && state.owner.boot !== identity.boot)) {
+      let stopOwnerProof = null;
+      const recheckInterruptedWindowsOwner = () => {
+        const owner = state.owner, observed = platform.probeProcessIdentity(owner);
+        let proof = null;
+        if (owner.boot === identity.boot) {
+          if (owner.guardScope === identity.guardScope) {
+            if (observed.state === 'dead' && observed.code === 'OWNER_PROCESS_ABSENT') proof = 'absent';
+            else if (stopRelease && isReuse(observed)) proof = 'reused';
+          }
+        } else if (observed.state === 'unknown' && observed.code === 'OWNER_NATIVE_BOOT_MISMATCH') {
+          const prior = platform.previousBootEvidence(owner, root, rootStore.stableRoot());
+          if (prior.state !== 'prior-boot' || prior.code !== 'OWNER_PROCESS_PRIOR_BOOT') throw refusal(prior.code ?? 'OWNER_PROCESS_UNKNOWN');
+          proof = 'prior-boot';
+        }
+        if (!proof) throw refusal(observed.code ?? 'OWNER_PROCESS_UNKNOWN');
+        if (stopRelease) {
+          if (stopOwnerProof !== null && stopOwnerProof !== proof) throw refusal('OWNER_NATIVE_PROCESS_UNKNOWN');
+          stopOwnerProof = proof;
+        }
+      };
+      const checkRecoveryBoundary = () => {
+        const boundary = journalStore.boundary();
+        inspectWindowsRecoveryMember(CONTROL + '/' + boundary.basename, boundary.identity, boundary.sha256, boundary.bytes);
+      };
+      if (strictRecovery) {
+        checkRecoveryBoundary();
+        recheckInterruptedWindowsOwner();
+        if (stopRelease) journalStore.checkMarker();
+      } else if (interruptedStop || active.length || (process.platform === 'win32' && state.owner && state.owner.boot !== identity.boot)) {
         const owner = state.owner, evidence = platform.probeProcessIdentity(owner);
         const sameBoot = owner.boot === identity.boot;
         const dead = evidence.state === 'dead' && (!interruptedStop || sameBoot && evidence.code === 'OWNER_PROCESS_ABSENT');
@@ -1014,8 +1172,10 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
           if (prior.state !== 'prior-boot' || prior.code !== 'OWNER_PROCESS_PRIOR_BOOT') throw refusal(prior.code ?? 'OWNER_PROCESS_UNKNOWN');
         }
       }
+      const validateCore = stopRelease ? (await import('./agent-owned-core.mjs')).validateCoreJournalState : undefined;
       const recoveryProofs = readOnlyHost ? validateReadOnlyHostFailure()
-        : interruptedStop ? validateInterruptedControllerStop(active) : [];
+        : interruptedStop ? validateInterruptedControllerStop(active, stopRelease, validateCore) : [];
+      const verifyRetirementTip = stopRelease ? journalStore.preserveRetirementTip() : null;
       const interruptedBarriers = interruptedStop || readOnlyHost ? JSON.stringify(state.barriers) : null;
       const recheckReuse = () => {
         if (!reusedOwner) return;
@@ -1026,6 +1186,11 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
       recheckReuse();
       // All old bytes/parents/members and the FINAL owner are proven first.
       const recovery = active.length ? randomUUID() : null;
+      const recovering = active.length ? { kind: 'recover', recovery,
+        members: startupClient ? [STARTUP_CLIENT, ...active] : active,
+        ...(startupClient && { startupClaim: { ...startup, identity: startupClient.identity, parent: startupClient.parent,
+          bytes: startupClient.bytes, providerLeaseId: startupClient.providerLeaseId } }),
+        ...(stopRelease && { stopRelease }) } : null;
       const nextRunId = randomUUID();
       if (rootStore) {
         state = rootStore.liveState(state);
@@ -1034,7 +1199,7 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
         if (publication) first.rootAnchor = publication.hash;
         const event = active.length ? 'recovery-intent' : 'run-begin';
         if (active.length) {
-          first.phase = 'recovering'; first.pending = { kind: 'recover', recovery, members: active };
+          first.phase = 'recovering'; first.pending = recovering;
         } else {
           first.runId = nextRunId; first.owner = identity; first.phase = 'starting';
           first.pending = null; first.barriers = [];
@@ -1046,28 +1211,52 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
           state.rootAnchor = publication.hash;
         }
       }
-      if (active.length) {
-        state.phase = 'recovering'; state.pending = { kind: 'recover', recovery, members: active };
+      if (recovering) {
+        state.phase = 'recovering'; state.pending = recovering;
         persist('recovery-intent');
         const backupDirectory = path.join(root, CONTROL, 'backup-' + recovery);
         await prepareDirectory(backupDirectory);
-        for (const [index, name] of active.entries()) {
-          const entry = state.entries[name];
-          const original = inspect(path.join(root, name), entry.identity, entry.sha256);
-          fileOperation(path.join(backupDirectory, String(index).padStart(3, '0') + '.bin'), {
+        for (const [index, name] of recovering.members.entries()) {
+          const entry = startupClient && name === STARTUP_CLIENT ? startupClient : state.entries[name];
+          const original = strictRecovery ? inspectWindowsRecoveryMember(name, entry.identity, entry.sha256, entry.bytes)
+            : inspect(path.join(root, name), entry.identity, entry.sha256);
+          const backup = fileOperation(path.join(backupDirectory, String(index).padStart(3, '0') + '.bin'), {
             action: 'create', data: original.raw.toString('base64') });
+          if (strictRecovery && (backup.sha256 !== original.sha256 || backup.bytes !== original.bytes))
+            throw refusal('OWNER_FILE_DATA_INVALID');
           seams.afterBackup?.({ index, role: entry.role });
         }
         // Refuse a changed process observation after the backup await, then
         // revalidate the complete old set before any retirement.
-        recheckReuse();
-        for (const name of active) {
-          const entry = state.entries[name];
-          inspect(path.join(root, name), entry.identity, entry.sha256);
+        if (strictRecovery) {
+          const current = await validateMembers(false, startup, stopRelease);
+          if (startupClient && !isDeepStrictEqual(inspectStartupClient(startup), startupClient)
+            || stopRelease && !isDeepStrictEqual(current, active)) throw refusal('OWNER_RECOVERY_INCOMPLETE');
+          rootStore.assertWritable(state);
+          checkRecoveryBoundary();
+          recheckInterruptedWindowsOwner();
+        } else {
+          recheckReuse();
+          for (const name of active) {
+            const entry = state.entries[name];
+            inspect(path.join(root, name), entry.identity, entry.sha256);
+          }
         }
-        for (const proof of recoveryProofs) inspect(proof.file, proof.identity, proof.sha256, false, { retainHandle: false });
+        for (const proof of recoveryProofs) {
+          if (proof.missing) {
+            if (exists(proof.file)) throw refusal('OWNER_BINDING_STATE_UNCERTAIN');
+          } else {
+            const checked = inspect(proof.file, proof.identity, proof.sha256, false, { retainHandle: false });
+            if (stopRelease && !historicalSame(checked.identity, proof.identity)) throw refusal('OWNER_BINDING_STATE_UNCERTAIN');
+          }
+        }
         if (interruptedBarriers !== null && JSON.stringify(state.barriers) !== interruptedBarriers) throw refusal('OWNER_RECOVERY_INCOMPLETE');
-        for (const name of active) releaseEntry(name);
+        // The recovery appends may themselves have sealed the original segment.
+        if (verifyRetirementTip) verifyRetirementTip();
+        else if (startupClient) journalStore.checkMarker();
+        // Retire old bytes in place; never commit the interrupted old operation.
+        if (startupClient) releaseEntry(STARTUP_CLIENT, startupClient);
+        for (const name of active) releaseEntry(name, null, Boolean(stopRelease));
         // The proven previous process's barriers retire with its complete owner set.
         if (interruptedBarriers !== null) state.barriers = [];
         state.pending = null; state.phase = 'stopped'; persist('recovery-committed');
@@ -1080,6 +1269,7 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
       // A failed acquire with no business/journal effect can be safely unwound.
       if (!effects && !childUncertain && !state?.pending && !guardHeld) diagnostic = safeCode(error);
       else mark(error);
+      if (startup) throw Object.assign(refusal(safeCode(error)), { stage: 'startup-recovery' });
       throw error;
     }
   }
@@ -1140,14 +1330,17 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
       };
     } catch (error) { throw mark(error); }
   }
-  function releaseEntry(name) {
-    const entry = state.entries[name];
+  function releaseEntry(name, startupClient = null, verifyReplacement = false) {
+    const entry = startupClient ?? state.entries[name];
     if (!entry || entry.released) throw refusal('OWNER_RELEASE_STATE');
     const data = bytesOf({ schema: 2, protocol: PROTOCOL, kind: 'released', rootId: bootstrap.rootId,
       runId: entry.runId, leaseId: entry.leaseId, role: entry.role, previousHash: entry.sha256 });
     const result = fileOperation(path.join(root, name), { action: 'replace', expected: entry.identity,
       expectedHash: entry.sha256, data: data.toString('base64') });
+    if ((startupClient || verifyReplacement) && (!historicalSame(result.identity, entry.identity)
+      || result.sha256 !== sha(data) || result.bytes !== data.length)) throw refusal('OWNER_FILE_DATA_INVALID');
     entry.sha256 = result.sha256; entry.bytes = result.bytes; entry.released = true;
+    if (startupClient) state.entries[name] = entry;
   }
   // Existing members only. This private Kernel operation is not business admission.
   // Public acquire/canAcquire retain their original roleFor restrictions.
@@ -1211,6 +1404,7 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
     } catch (error) { mark(error); return false; }
   }
   function beginBarrier(stage) {
+    if (!opened || !state) throw refusal('OWNER_NOT_OPEN');
     assertCapability(true);
     if (typeof stage !== 'string' || !/^[A-Za-z][A-Za-z0-9._:-]{0,95}$/.test(stage)) throw refusal('OWNER_STAGE_INVALID');
     const token = randomUUID();
@@ -1231,6 +1425,7 @@ export function createRuntimeOwnership({ directory, legacyOrigin }, seams = {}) 
     });
   }
   function fail(code, stage = 'runtime') {
+    if (!opened || !state) throw refusal('OWNER_NOT_OPEN');
     diagnostic ??= /^[A-Z][A-Z0-9_]{1,95}$/.test(code ?? '') ? code : 'OWNER_RUNTIME_FAILED';
     poisoned = true;
     if (state) {

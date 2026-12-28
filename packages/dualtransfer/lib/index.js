@@ -1,10 +1,13 @@
 import z from '@deepseek-ai/schemastery';
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { types } from 'node:util';
 import { setEnvironmentData } from 'node:worker_threads';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { Session, SessionId } from '@deepseek-ai/dsh-session';
+import * as sessionApi from '@deepseek-ai/dsh-session';
+import { scopeOf } from '@deepseek-ai/dsh-scope';
+import { loadSourceSession } from './source-contract.mjs';
 import { createConfigSchema } from './config.mjs';
 import { createAgentOnlyController, createAgentOnlyRpcHandler } from './agent-plugin.mjs';
 import { failure } from './private-fs.mjs';
@@ -27,7 +30,9 @@ function rejectLegacy(fiber) {
   if (fiber.uid !== null && LEGACY.has(fiber.runtime?.name)) throw failure('LEGACY_PLUGIN_EXCLUDED');
 }
 export const name = 'dsh-plugin-dualtransfer';
-export const inject = ['tools', 'agents', 'sessions', 'sessionController', 'profileContext'];
+const sourceSession = await loadSourceSession(sessionApi);
+const needsSessionData = sessionApi.Session === undefined;
+export const inject = ['tools', 'agents', 'sessions', 'sessionController', 'profileContext', ...(needsSessionData ? ['sessionData'] : [])];
 export const Config = createConfigSchema(z);
 export const RPC_CHANNEL = '/dualtransfer-rpc';
 function liveAgent(ctx, sessionId) {
@@ -72,8 +77,40 @@ function validateRequest(request) {
     || (action !== 'check' && !UUID_V4.test(payload.operationId ?? ''))) throw failure('INVALID_INPUT');
   return { action, payload };
 }
-export function createRpcHandler(ctx, connection, manager, isClosed = () => false) {
-  const owner = peer => peer?.principal?.kind === 'owner' && peer === connection.browserPeer && connection.allowsRemoteAuthorities !== true;
+// Newer hosts reserve connection.browserPeer for trusted in-process callers.
+// The RPC Peer itself must belong to the live, official login provider. API
+// owners are issued by a different child scope and lack a browser login;
+// remote providers can also register a device, so neither proof alone suffices.
+const tokenProvider = needsSessionData ? await import('@deepseek-ai/dsh-host-authentication-token').catch(() => null) : null;
+// Desktop registers its private provider from the application installation,
+// not necessarily from a package visible in the Web profile's dependency tree.
+function desktopAuthentication(profile) {
+  if (!needsSessionData || profile?.name !== 'desktop') return null;
+  try {
+    const host = createRequire(profile.installAnchor).resolve('@deepseek-ai/dsh-desktop-host');
+    return createRequire(host)('@deepseek-ai/dsh-host-authentication-desktop');
+  } catch { return null; }
+}
+function directlyOwned(ctx, fiber, provider) {
+  if (!provider || typeof provider.apply !== 'function') return false;
+  const runtime = ctx.registry.get(provider);
+  return runtime?.callback === provider.apply && fiber.runtime === runtime && fiber.uid !== null
+    && [...runtime.fibers].includes(fiber);
+}
+function isLocalBrowser(ctx, connection, peer, desktopProvider) {
+  if (!needsSessionData) return peer === connection.browserPeer;
+  try {
+    if (connection.allowsRemoteAuthorities !== false || !['127.0.0.1', '::1'].includes(ctx.webServer.host)
+        || peer?.principal?.kind !== 'owner' || peer.signal?.aborted !== false || scopeOf(peer.ctx) !== peer) return false;
+    const fiber = peer.ctx.fiber;
+    if (fiber.uid === null) return false;
+    const parent = fiber.parent.fiber;
+    return directlyOwned(ctx, parent, desktopProvider)
+      || (directlyOwned(ctx, parent, tokenProvider) && !!ctx.get('deviceHub')?.lookup(peer));
+  } catch { return false; }
+}
+export function createRpcHandler(ctx, connection, manager, isClosed = () => false, isBrowser = peer => peer === connection.browserPeer) {
+  const owner = peer => peer?.principal?.kind === 'owner' && isBrowser(peer) && connection.allowsRemoteAuthorities !== true;
   return async (method, request, signal, peer) => {
     try {
       if (!owner(peer)) throw failure('FORBIDDEN');
@@ -157,7 +194,8 @@ export function apply(ctx, config = {}) {
     let controller;
     try {
       if (process.platform === 'win32') setEnvironmentData('dsh-plugin-dualtransfer.profileDirectory', ctx.get('profileContext')?.dir);
-      controller = createAgentOnlyController({ ctx, defineTool, createUserMessage, Session, SessionId });
+      const Session = sourceSession(needsSessionData ? ctx.sessionData : undefined);
+      controller = createAgentOnlyController({ ctx, defineTool, createUserMessage, Session, SessionId: sessionApi.SessionId });
     }
     catch (error) { releaseEntry(); throw error; }
     const disposers = []; let closed = false, projects;
@@ -181,12 +219,14 @@ export function apply(ctx, config = {}) {
         while (prototype && !getter) { getter = Object.getOwnPropertyDescriptor(prototype, 'rpc')?.get; prototype = Object.getPrototypeOf(prototype); }
         if (!getter) throw failure('FORMAL_RPC_UNAVAILABLE');
         const rpc = getter.call(connection);
-        const agent = createAgentOnlyRpcHandler(ctx, connection, controller, (ownerCtx, sessionId, options) => resolveLocalContext(ownerCtx, sessionId,
-          { ...options, assertCurrent: () => !closed && (options.assertCurrent === undefined || options.assertCurrent() === true) }));
-        const session = createAgentSessionRpcHandler(ctx, connection, controller, (ownerCtx, sessionId, options) => resolveLocalContext(ownerCtx, sessionId,
-          { ...options, assertCurrent: () => !closed && (options.assertCurrent === undefined || options.assertCurrent() === true) }));
-        const compatibility = createRpcHandler(ctx, connection, manager, () => closed);
-        const project = createProjectRpcHandler(connection, projects, () => closed);
+        const desktopProvider = desktopAuthentication(ctx.profileContext);
+        const isBrowser = peer => !closed && isLocalBrowser(rpcCtx, connection, peer, desktopProvider);
+        const resolve = (ownerCtx, sessionId, options) => resolveLocalContext(ownerCtx, sessionId,
+          { ...options, assertCurrent: () => !closed && (options.assertCurrent === undefined || options.assertCurrent() === true) });
+        const agent = createAgentOnlyRpcHandler(ctx, connection, controller, resolve, isBrowser);
+        const session = createAgentSessionRpcHandler(ctx, connection, controller, resolve, isBrowser);
+        const compatibility = createRpcHandler(ctx, connection, manager, () => closed, isBrowser);
+        const project = createProjectRpcHandler(connection, projects, () => closed, isBrowser);
         return rpc.handle(RPC_CHANNEL, async (method, ...args) => {
           if (method === 'project') return project(method, ...args);
           if (method === 'agent') return agent(method, ...args);

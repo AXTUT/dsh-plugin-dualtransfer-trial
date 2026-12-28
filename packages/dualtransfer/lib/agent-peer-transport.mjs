@@ -5,7 +5,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { failure } from './private-fs.mjs';
 import { assertRuntimeCapability, beginRuntimeBarrierAsync, failRuntimeBarrierAsync, createFailureLatch, brandAgentFailure } from './agent-failure.mjs';
 import { validateAgentMessageScope } from './agent-message-store.mjs';
-import { createAgentPeerIdentity, validateAgentPeerEndpoint, verifyAgentPeerSignature } from './agent-peer-identity.mjs';
+import { createAgentPeerIdentity, MAX_PAIRED_DEVICES, validateAgentPeerEndpoint, verifyAgentPeerSignature } from './agent-peer-identity.mjs';
 
 const CIPHER = 'ECDHE-PSK-CHACHA20-POLY1305';
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$(?![\s\S])/;
@@ -154,7 +154,7 @@ export function readAgentPeerListener(server, live) {
 export function validateAgentPskServerIdentity({ expectedIdentity, selectedIdentity, key, protocol, cipher, certificate } = {}) {
   try {
     const id = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
-    const allowedIdentity = new RegExp(`^(?:(?:invite|lan):${id}|pair:${id}:${id})$(?![\\s\\S])`);
+    const allowedIdentity = new RegExp(`^(?:(?:invite|lan|lan-code):${id}|pair:${id}:${id})$(?![\\s\\S])`);
     if (typeof expectedIdentity !== 'string' || !allowedIdentity.test(expectedIdentity) || selectedIdentity !== expectedIdentity
       || !Buffer.isBuffer(key) || key.length !== 32 || protocol !== 'TLSv1.2' || cipher !== CIPHER
       || !exact(certificate, []) || Object.getPrototypeOf(certificate) !== Object.prototype) return failure('AGENT_PSK_IDENTITY_INVALID');
@@ -164,10 +164,11 @@ export function validateAgentPskServerIdentity({ expectedIdentity, selectedIdent
 
 /** Owner-selected endpoints and new owned identity only. No App/Core/listener is loaded at construction. */
 export function createAgentPeerTransport({ directory, host = '127.0.0.1', port = 0, authorizeOwner = () => false,
-  now = Date.now, handshakeTimeoutMs = 5000, drainTimeoutMs = 5000, reconnectMs = 1000, runtime, takeLanPairing = () => null } = {}) {
+  now = Date.now, handshakeTimeoutMs = 5000, drainTimeoutMs = 5000, reconnectMs = 1000, runtime,
+  takeLanPairing = () => null, takeLanCode = () => null, authorizePairing = () => true } = {}) {
   assert(typeof directory === 'string' && path.isAbsolute(directory) && typeof host === 'string' && host.length > 0
     && Number.isInteger(port) && port >= 0 && port <= 65535 && typeof authorizeOwner === 'function' && typeof now === 'function'
-    && typeof takeLanPairing === 'function', 'AGENT_PEER_OPTIONS_INVALID');
+    && typeof takeLanPairing === 'function' && typeof takeLanCode === 'function' && typeof authorizePairing === 'function', 'AGENT_PEER_OPTIONS_INVALID');
   for (const value of [handshakeTimeoutMs, drainTimeoutMs, reconnectMs]) assert(Number.isSafeInteger(value) && value >= 50 && value <= 30000, 'AGENT_PEER_OPTIONS_INVALID');
   assertRuntimeCapability(runtime);
   const identity = createAgentPeerIdentity({ directory: path.join(directory, 'identity'), now, runtime });
@@ -175,12 +176,14 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
   let live = false, started = false, state = 'stopped', server = null, starting = null, stopping = null;
   let quiescing = false, quiesceBarrier, quiescePromise = null, networkClosing = null;
   let onMessage, onAck, peer = null, localReady = false, localToken = null, peerReady = false, peerToken = null;
-  let authorityVersion = 0, lastErrorCode = null, dialing = false, reconnectTimer = null;
+  let authorityVersion = 0, lastErrorCode = null;
   let communication = null, lanPairingChannel = null;
-  let localSessionRoutes = Object.freeze([]), sessionRevision = 0, remoteSessionRoutes = Object.freeze([]), remoteSessionEpoch = null;
+  let localSessionRoutes = Object.freeze([]), primarySessions = new Set(), sessionRevision = 0;
   let sessionOnRoutes, sessionOnMessage;
   let localTargetDisplay = null, localDisplayToken = null, targetDisplayRevision = 0, peerTargetDisplay = null, targetDisplayErrorCode = null;
-  const sessionPending = new Map(), sessionReceived = new Map();
+  // `peer` remains the original business pair. Session traffic is keyed by the
+  // authenticated device on the same listener and original paired channels.
+  const peers = new Map(), dialing = new Set(), reconnectTimers = new Map(), sessionReceived = new Map();
   const sockets = new Set(), channels = new Set(), jobs = new Set(), connectionJobs = new Set(), displayJobs = new Set(), timers = new Set(), subscribers = new Set();
   const serverAuth = new WeakMap(), pairChannels = new Map(), existingScopes = new WeakMap();
   // A candidate checks the saved local token against the authenticated peer;
@@ -236,28 +239,43 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
     return validateAgentMessageScope({ pairingId: trust.pairingId, generation: trust.generation,
       localDeviceId: identity.publicIdentity().deviceId, peerDeviceId: trust.peerDeviceId, localTargetToken: localToken, peerTargetToken: peerToken });
   }
+  function channelTrust(channel) {
+    const trust = identity.trust(channel.peerDeviceId);
+    assert(trust && channel.pairingId === trust.pairingId && channel.generation === trust.generation,
+      'AGENT_PEER_AUTHENTICATION_FAILED');
+    return trust;
+  }
+  function trustByPairingId(id) {
+    const device = identity.snapshot().devices.find(item => item.pairingId === id);
+    return device ? identity.trust(device.deviceId) : null;
+  }
   function snapshot() {
     const info = identity.snapshot();
     let ready = false; try { ready = currentScope() !== null; } catch { lastErrorCode = identity.snapshot().errorCode ?? 'AGENT_PEER_IDENTITY_UNAVAILABLE'; }
-    const connected = Boolean(live && !stopping && peer?.authenticated && !peer.candidate && !peer.socket.destroyed
-      && peer.mode === 'pair' && info.paired && peer.peerDeviceId === info.peerDeviceId
-      && peer.pairingId === info.pairingId && peer.generation === info.generation);
+    const connectedTo = (channel, item) => Boolean(live && !stopping && channel?.authenticated && !channel.candidate
+      && !channel.socket.destroyed && channel.mode === 'pair' && channel.peerDeviceId === item.deviceId
+      && channel.pairingId === item.pairingId && channel.generation === item.generation);
+    const connected = info.paired && connectedTo(peer, { ...info, deviceId: info.peerDeviceId });
+    const devices = Object.freeze(info.devices.map(item => {
+      const channel = peers.get(item.deviceId), connected = !quiescing && connectedTo(channel, item);
+      return Object.freeze({ ...item, connected, sessionMultiplex: Boolean(connected && channel.sessionMultiplex) });
+    }));
     const request = lanPairingChannel;
-    const nearby = live && !quiescing && !stopping && !info.paired && request && !request.socket.destroyed
+    const nearby = live && !quiescing && !stopping && request && !request.localCommitted && !request.socket.destroyed
       && request.pending.expiresAt > now() ? request.pending : null;
+    const pendingFingerprint = nearby ? createHash('sha256').update(Buffer.from(nearby.peerPublicKey, 'base64')).digest('hex') : info.pendingFingerprint;
     return Object.freeze({ state: ready ? 'ready' : state, ...readAgentPeerListener(server, live), paired: info.paired, connected,
-      localReady, peerReady, ready, deviceId: info.deviceId, peerDeviceId: nearby?.peerDeviceId ?? info.peerDeviceId, pairingId: info.pairingId,
-      generation: info.generation, pendingPairingId: nearby?.pairingId ?? info.pendingPairingId,
-      pendingExpiresAt: nearby?.expiresAt ?? info.pendingExpiresAt,
-      peerFingerprint: nearby ? createHash('sha256').update(Buffer.from(nearby.peerPublicKey, 'base64')).digest('hex') : info.peerFingerprint,
+      localReady, peerReady, ready, deviceId: info.deviceId, peerDeviceId: info.paired ? info.peerDeviceId : nearby?.peerDeviceId ?? info.peerDeviceId,
+      pairingId: info.pairingId, generation: info.generation, devices, pendingPairingId: nearby?.pairingId ?? info.pendingPairingId,
+      pendingExpiresAt: nearby?.expiresAt ?? info.pendingExpiresAt, pendingFingerprint,
+      peerFingerprint: info.paired ? info.peerFingerprint : pendingFingerprint,
       ...(nearby ? { nearbyPairing: Object.freeze({ pairingId: nearby.pairingId, code: request.lanCode,
         role: request.role, localApproved: nearby.localApproved }) } : {}),
+      pairingAvailable: Boolean(live && !stopping && !quiescing && !request && !info.pendingPairingId && devices.length < MAX_PAIRED_DEVICES),
       invitationPending: info.invitationPending, authorityVersion, lastErrorCode,
-      sessionMultiplex: Boolean(live && !quiescing && peer?.authenticated && !peer.candidate && !peer.socket.destroyed && peer.sessionMultiplex),
-      remoteSessionCount: remoteSessionRoutes.length,
-       targetDisplaySupported: Boolean(connected && !quiescing && peer.targetDisplay),
-       peerTargetDisplay: connected && !quiescing && peerReady ? peerTargetDisplay : null,
-       targetDisplayErrorCode });
+      sessionMultiplex: Boolean(connected && !quiescing && peer.sessionMultiplex), remoteSessionCount: peer?.remoteSessionRoutes.length ?? 0,
+      targetDisplaySupported: Boolean(connected && !quiescing && peer.targetDisplay),
+      peerTargetDisplay: connected && !quiescing && peerReady ? peerTargetDisplay : null, targetDisplayErrorCode });
   }
   function notify() {
     authorityVersion++;
@@ -272,6 +290,10 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
   function clearTargetDisplay() { peerTargetDisplay = null; targetDisplayErrorCode = null; }
   function error(error) { lastErrorCode = codeOf(error); notify(); return failure(lastErrorCode); }
   function active() { assert(live && !stopping && !quiescing, 'AGENT_PEER_STOPPED'); }
+  function pairingAuthorized() {
+    if (!live || stopping || quiescing) return false;
+    try { return authorizePairing() === true && live && !stopping && !quiescing; } catch { return false; }
+  }
   function validLanCredential(credential, id) {
     return typeof id === 'string' && UUID.test(id) && credential?.id === id
       && typeof credential.peerDeviceId === 'string' && UUID.test(credential.peerDeviceId)
@@ -328,51 +350,52 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
     }), displayJobs);
   }
   function signed(channel, type, data, beforeWrite) { return write(channel, { type, data, signature: identity.sign({ type, data }) }, beforeWrite); }
-  function sessionDirectoryNotice() {
+  function sessionDirectoryNotice(channel, forgotten = false) {
     if (!sessionOnRoutes) return;
+    const failed = () => { if (peer === channel) lastErrorCode = 'AGENT_SESSION_OBSERVER_FAILED'; };
     try {
-      const result = sessionOnRoutes({ deviceId: remoteSessionEpoch ? peer?.peerDeviceId ?? null : null,
-        routes: clone(remoteSessionRoutes), epoch: remoteSessionEpoch });
-      if (result && typeof result.then === 'function') tracked(Promise.resolve(result).catch(() => { lastErrorCode = 'AGENT_SESSION_OBSERVER_FAILED'; }));
-    } catch { lastErrorCode = 'AGENT_SESSION_OBSERVER_FAILED'; }
-  }
-  function clearSessionDirectory() {
-    remoteSessionRoutes = Object.freeze([]); remoteSessionEpoch = null; sessionDirectoryNotice();
+      const result = sessionOnRoutes({ deviceId: channel.peerDeviceId,
+        routes: clone(channel.remoteSessionRoutes), epoch: channel.remoteSessionEpoch, ...(forgotten ? { forgotten: true } : {}) });
+      if (result && typeof result.then === 'function') tracked(Promise.resolve(result).catch(failed));
+    } catch { failed(); }
   }
   function retireSessionChannel(channel, reason) {
-    for (const pending of [...sessionPending.values()]) if (pending.channel === channel) pending.finish(reason);
-    if (peer === channel) clearSessionDirectory();
+    for (const pending of [...channel.sessionPending.values()]) pending.finish(reason);
+    if (peers.get(channel.peerDeviceId) === channel && channel.remoteSessionEpoch) {
+      channel.remoteSessionRoutes = Object.freeze([]); channel.remoteSessionEpoch = null; sessionDirectoryNotice(channel);
+    }
   }
+  const deliveryChannelCurrent = channel => live && !stopping && !quiescing
+    && peers.get(channel.peerDeviceId) === channel && !channel.socket.destroyed;
   function sessionContext(channel) {
-    const trust = identity.trust();
-    assert(live && !quiescing && !stopping && trust && peer === channel && !channel.socket.destroyed
-      && channel.mode === 'pair' && channel.authenticated && !channel.candidate && channel.peerDeviceId === trust.peerDeviceId,
-    'AGENT_PEER_DISCONNECTED');
+    assert(deliveryChannelCurrent(channel) && channel.mode === 'pair' && channel.authenticated && !channel.candidate,
+      'AGENT_PEER_DISCONNECTED');
     assert(channel.sessionMultiplex === true, 'AGENT_SESSION_MULTIPLEX_UNSUPPORTED');
-    assert(channel.pairingId === trust.pairingId && channel.generation === trust.generation, 'AGENT_PEER_AUTHENTICATION_FAILED');
-    return trust;
+    return channelTrust(channel);
   }
   function sessionData(channel, trust) {
     return { pairingId: trust.pairingId, generation: trust.generation, deviceId: identity.publicIdentity().deviceId, channelBinding: channel.binding };
   }
-  function sessionRouteCurrent(envelope) {
-    const local = identity.publicIdentity().deviceId, trust = identity.trust();
-    return Boolean(trust && envelope.sourceDeviceId === local && envelope.targetDeviceId === trust.peerDeviceId
+  function sessionRouteCurrent(channel, envelope) {
+    return Boolean(channel.remoteSessionEpoch && envelope.sourceDeviceId === identity.publicIdentity().deviceId
+      && envelope.targetDeviceId === channel.peerDeviceId
+      && (peer === channel || !primarySessions.has(envelope.sourceSessionId))
       && sessionRouteMatches(localSessionRoutes, envelope.sourceSessionId, envelope.sourceToken)
-      && sessionRouteMatches(remoteSessionRoutes, envelope.targetSessionId, envelope.targetToken));
+      && sessionRouteMatches(channel.remoteSessionRoutes, envelope.targetSessionId, envelope.targetToken));
   }
-  function retireStaleSessions() {
-    for (const pending of [...sessionPending.values()]) if (!sessionRouteCurrent(pending.envelope)) pending.finish('AGENT_SESSION_ROUTE_STALE');
+  function retireStaleSessions(channel) {
+    for (const pending of [...channel.sessionPending.values()]) if (!sessionRouteCurrent(channel, pending.envelope)) pending.finish('AGENT_SESSION_ROUTE_STALE');
   }
-  const deliveryChannelCurrent = channel => live && !stopping && !quiescing && peer === channel && !channel.socket.destroyed;
-  const sessionSourceCurrent = (envelope, trust) => Boolean(remoteSessionEpoch
+  const sessionSourceCurrent = (channel, envelope, trust) => Boolean(channel.remoteSessionEpoch
     && envelope.sourceDeviceId === trust.peerDeviceId && envelope.targetDeviceId === identity.publicIdentity().deviceId
-    && sessionRouteMatches(remoteSessionRoutes, envelope.sourceSessionId, envelope.sourceToken));
-  const localSessionCurrent = envelope => sessionRouteMatches(localSessionRoutes, envelope.targetSessionId, envelope.targetToken);
+    && sessionRouteMatches(channel.remoteSessionRoutes, envelope.sourceSessionId, envelope.sourceToken));
+  const localSessionCurrent = (channel, envelope) => (peer === channel || !primarySessions.has(envelope.targetSessionId))
+    && sessionRouteMatches(localSessionRoutes, envelope.targetSessionId, envelope.targetToken);
   const advertisedRouteKey = (id, token) => JSON.stringify([id, token]);
   async function advertiseSessions(channel) {
     if (!channel?.sessionMultiplex) return;
-    const trust = sessionContext(channel), routes = localSessionRoutes;
+    const trust = sessionContext(channel), routes = peer === channel || !primarySessions.size ? localSessionRoutes
+      : localSessionRoutes.filter(item => !primarySessions.has(item.sessionId));
     assert(Number.isSafeInteger(sessionRevision + 1), 'AGENT_SESSION_ROUTES_INVALID');
     await signed(channel, 'session.routes', { ...sessionData(channel, trust), revision: ++sessionRevision, routes }, () => {
       // The peer may send to a recently withdrawn destination before it sees the next directory.
@@ -387,10 +410,10 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
   }
   function receiveSessionMessage(channel, { requestId, envelope: value }, trust) {
     const envelope = sessionEnvelope(value);
-    assert(sessionSourceCurrent(envelope, trust), 'AGENT_SESSION_ROUTE_STALE');
+    assert(sessionSourceCurrent(channel, envelope, trust), 'AGENT_SESSION_ROUTE_STALE');
     const key = JSON.stringify([trust.pairingId, trust.generation, ...SESSION_ROUTE_KEYS.map(field => envelope[field])]);
-    const received = sessionReceived.get(key), pending = channel.sessionInFlight.get(key);
-    assert(localSessionCurrent(envelope) || received
+    const received = sessionReceived.get(trust.peerDeviceId)?.get(key), pending = channel.sessionInFlight.get(key);
+    assert(localSessionCurrent(channel, envelope) || received
       || channel.sessionAdvertised.has(advertisedRouteKey(envelope.targetSessionId, envelope.targetToken)), 'AGENT_SESSION_ROUTE_STALE');
     assert((!received || same(received.envelope, envelope)) && (!pending || same(pending.envelope, envelope)),
       'AGENT_SESSION_MESSAGE_CONFLICT');
@@ -419,24 +442,26 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
   async function deliverSessionMessage(channel, requestId, envelope, key, trust) {
     // A channel/route may retire while this valid message is queued. No new
     // business admission or confirmation is allowed after the source retires.
-    if (!deliveryChannelCurrent(channel) || !sessionSourceCurrent(envelope, trust)) return;
+    if (!deliveryChannelCurrent(channel) || !sessionSourceCurrent(channel, envelope, trust)) return;
     sessionContext(channel);
-    let received = sessionReceived.get(key);
+    let receivedForDevice = sessionReceived.get(trust.peerDeviceId);
+    if (!receivedForDevice) { receivedForDevice = new Map(); sessionReceived.set(trust.peerDeviceId, receivedForDevice); }
+    let received = receivedForDevice.get(key);
     assert(!received || same(received.envelope, envelope), 'AGENT_SESSION_MESSAGE_CONFLICT');
     if (!received) {
-      if (sessionReceived.size >= 256) {
+      if (receivedForDevice.size >= 256) {
         let evicted = false;
-        for (const [oldKey, entry] of sessionReceived) if (entry.done) { sessionReceived.delete(oldKey); evicted = true; break; }
+        for (const [oldKey, entry] of receivedForDevice) if (entry.done) { receivedForDevice.delete(oldKey); evicted = true; break; }
         assert(evicted, 'AGENT_PEER_BACKPRESSURE');
       }
       received = { envelope, done: false, result: null };
-      sessionReceived.set(key, received);
-      const handler = sessionOnMessage, epoch = remoteSessionEpoch;
+      receivedForDevice.set(key, received);
+      const handler = sessionOnMessage, epoch = channel.remoteSessionEpoch;
       received.result = Promise.resolve().then(async () => {
-        if (!deliveryChannelCurrent(channel) || epoch !== remoteSessionEpoch || !sessionSourceCurrent(envelope, trust)) return SESSION_NO_ACK;
+        if (!deliveryChannelCurrent(channel) || epoch !== channel.remoteSessionEpoch || !sessionSourceCurrent(channel, envelope, trust)) return SESSION_NO_ACK;
         // A directory withdrawal can race the send. It cannot prove that this message
         // never committed (an older result may have aged out); only the handler can.
-        if (!localSessionCurrent(envelope)) return SESSION_NO_ACK;
+        if (!localSessionCurrent(channel, envelope)) return SESSION_NO_ACK;
         let result;
         try { result = await handler(clone(envelope), { deviceId: trust.peerDeviceId, epoch }); }
         catch (cause) {
@@ -449,7 +474,7 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
       }).finally(() => { received.done = true; });
     }
     const result = await received.result;
-    if (result === SESSION_NO_ACK || !deliveryChannelCurrent(channel) || !sessionSourceCurrent(envelope, trust)) return;
+    if (result === SESSION_NO_ACK || !deliveryChannelCurrent(channel) || !sessionSourceCurrent(channel, envelope, trust)) return;
     sessionContext(channel);
     const data = { ...sessionData(channel, trust), requestId, ...sessionRoute(envelope) };
     if (result === SESSION_REFUSED) {
@@ -457,7 +482,7 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
       return;
     }
     // A durable commit does not grant ACK authority to a withdrawn destination.
-    if (localSessionCurrent(envelope)) await signed(channel, 'session.ack', { ...data, ...result });
+    if (localSessionCurrent(channel, envelope)) await signed(channel, 'session.ack', { ...data, ...result });
   }
   async function advertiseTargetDisplay(channel, force = false) {
     if (!live || stopping || quiescing || peer !== channel || !channel?.targetDisplay || !channel.authenticated
@@ -486,9 +511,15 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
   function clearPeer(channel) {
     retireSessionChannel(channel, 'AGENT_PEER_DISCONNECTED');
     if (communication?.channel === channel) communication.finish('AGENT_PEER_DISCONNECTED');
-    if (peer !== channel) return;
-    peer = null; peerReady = false; peerToken = null; clearTargetDisplay();
-    if (live) { state = identity.snapshot().paired ? 'paired' : 'listening'; notify(); scheduleReconnect(); }
+    const device = channel.peerDeviceId;
+    if (peers.get(device) === channel) {
+      peers.delete(device);
+      if (peer === channel) {
+        peer = null; peerReady = false; peerToken = null; clearTargetDisplay();
+        if (live && !quiescing && !stopping) { state = identity.snapshot().paired ? 'paired' : 'listening'; notify(); }
+      } else if (live && !quiescing && !stopping) displayNotice();
+    }
+    if (channel.mode === 'pair' && !channel.candidate) scheduleReconnect(device);
   }
   function closeChannel(channel, reason = 'AGENT_PEER_DISCONNECTED') {
     retireSessionChannel(channel, reason);
@@ -497,36 +528,43 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
   }
   function expiry(channel, expiresAt) {
     cancel(channel.deadline);
-    channel.deadline = later(() => { lastErrorCode = 'AGENT_PAIRING_EXPIRED'; closeChannel(channel); notify(); }, Math.max(1, expiresAt - now()));
+    channel.deadline = later(() => {
+      if (!pairingAuthorized()) return;
+      if (!identity.snapshot().paired) { lastErrorCode = 'AGENT_PAIRING_EXPIRED'; notify(); }
+      closeChannel(channel);
+    }, Math.max(1, expiresAt - now()));
   }
   async function readyFrame(channel, proofOnly = false) {
-    const trust = identity.trust(); assert(trust, 'AGENT_PAIRING_REQUIRED');
-    const ready = !proofOnly && localReady;
+    const trust = channelTrust(channel);
+    const ready = !proofOnly && peer === channel && localReady;
     await signed(channel, 'ready', { pairingId: trust.pairingId, generation: trust.generation,
       deviceId: identity.publicIdentity().deviceId, ready, targetToken: ready ? localToken : null, channelBinding: channel.binding });
   }
   async function activate(channel) {
-    active(); const trust = identity.trust();
-    assert(channel.authenticated && !channel.candidate && trust && channel.peerDeviceId === trust.peerDeviceId, 'AGENT_PEER_AUTHENTICATION_FAILED');
-    if (peer === channel) return true;
-    if (peer && !peer.socket.destroyed) {
-      // Both endpoints may dial after a repair. Prefer the same physical
-      // connection at both ends, while retaining the ordinary sole joiner.
-      const preferredRole = identity.publicIdentity().deviceId < trust.peerDeviceId ? 'joiner' : 'inviter';
-      if (channel.role !== preferredRole || peer.role === preferredRole) { closeChannel(channel); return false; }
-      closeChannel(peer);
+    active(); const trust = channelTrust(channel), device = trust.peerDeviceId;
+    assert(channel.authenticated && !channel.candidate, 'AGENT_PEER_AUTHENTICATION_FAILED');
+    const previous = peers.get(device);
+    if (previous === channel) return true;
+    if (previous) {
+      // Both endpoints prefer the same physical connection after a repair.
+      const preferredRole = identity.publicIdentity().deviceId < device ? 'joiner' : 'inviter';
+      if (!previous.socket.destroyed && (channel.role !== preferredRole || previous.role === preferredRole)) { closeChannel(channel); return false; }
+      closeChannel(previous);
     }
-    peer = channel; channel.pairingId = trust.pairingId; channel.generation = trust.generation;
-    peerReady = false; peerToken = null; clearTargetDisplay(); clearSessionDirectory(); state = 'paired'; notify();
+    peers.set(device, channel);
+    cancel(reconnectTimers.get(device)); reconnectTimers.delete(device);
+    if (identity.snapshot().pairingId === trust.pairingId) {
+      peer = channel; peerReady = false; peerToken = null; clearTargetDisplay(); state = 'paired'; notify();
+    } else displayNotice();
     await readyFrame(channel);
-    if (live && !quiescing && peer === channel && !channel.socket.destroyed) {
+    if (deliveryChannelCurrent(channel)) {
       await advertiseSessions(channel); tracked(advertiseTargetDisplay(channel), displayJobs);
     }
     return true;
   }
   function publishPairing(channel, pending) {
     if (channel.lan) {
-      assert(!lanPairingChannel && !identity.trust() && !identity.pending(), 'AGENT_PAIR_ALREADY_PRESENT');
+      assert(!lanPairingChannel && identity.canPair(pending), 'AGENT_PAIR_ALREADY_PRESENT');
       // Both dialogs show the same value only on the same TLS connection. UDP
       // discovery by itself does not authenticate either device.
       channel.lanCode = channel.socket.exportKeyingMaterial(16, 'EXPORTER-DualTransfer-Nearby-Approval-v1').toString('hex');
@@ -536,22 +574,38 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
       identity.beginPairing(pending);
     }
     channel.pending = pending; channel.peerPublicKey = pending.peerPublicKey; channel.peerDeviceId = pending.peerDeviceId;
-    pairChannels.set(pending.pairingId, channel); expiry(channel, pending.expiresAt); state = 'approval-required'; notify();
+    pairChannels.set(pending.pairingId, channel); expiry(channel, pending.expiresAt);
+    if (!identity.snapshot().paired) state = 'approval-required';
+    displayNotice();
   }
   async function maybeCommit(channel) {
-    active(); assert(!channel.socket.destroyed, 'AGENT_PEER_DISCONNECTED');
-    const pending = channel.lan ? channel.pending : identity.pending();
+    if (!pairingAuthorized()) return;
+    assert(!channel.socket.destroyed && channels.has(channel), 'AGENT_PEER_DISCONNECTED');
+    const issued = channel.pending;
+    assert(issued && pairChannels.get(issued.pairingId) === channel && (!channel.lan || lanPairingChannel === channel), 'AGENT_PAIRING_INVALID');
+    const pending = channel.lan ? issued : identity.pending();
     if (!channel.localCommitted && pending?.localApproved && pending.remoteApproved) {
+      assert(pending.pairingId === issued.pairingId && pending.generation === issued.generation
+        && pending.peerDeviceId === issued.peerDeviceId && pending.expiresAt > now(), 'AGENT_PAIRING_INVALID');
+      const wasPaired = identity.snapshot().paired;
+      // Incoming approval has no browser RPC. Check the retained Controller
+      // synchronously at the trust write, even after the local approval send.
+      if (!pairingAuthorized()) return;
       identity.commitPairing(pending.pairingId, channel.lan ? pending : undefined);
-      channel.localCommitted = true; state = 'paired'; notify();
+      channel.localCommitted = true;
+      if (wasPaired) displayNotice(); else { state = 'paired'; notify(); }
+      if (!pairingAuthorized()) return;
       await signed(channel, 'pair.committed', { pairingId: pending.pairingId, generation: pending.generation, deviceId: identity.publicIdentity().deviceId });
     }
-    if (channel.localCommitted && channel.peerCommitted) {
+    if (channel.localCommitted && channel.peerCommitted && pairingAuthorized()) {
       cancel(channel.deadline); closeChannel(channel);
-      if (channel.role === 'joiner') scheduleReconnect(0);
+      if (channel.role === 'joiner') scheduleReconnect(channel.peerDeviceId, 0);
     }
   }
   async function frame(channel, value) {
+    // Local authority withdrawal is not permission to close a socket or write
+    // a diagnostic before the existing Native retirement barrier owns it.
+    if (channel.mode === 'invite' && !pairingAuthorized()) return;
     active(); assert(!channel.socket.destroyed && channels.has(channel), 'AGENT_PEER_DISCONNECTED');
     assert(value && typeof value.type === 'string', 'AGENT_PEER_FRAME_INVALID');
     if (channel.mode === 'invite') {
@@ -562,11 +616,13 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
           && data.invitationId === channel.invitationId && UUID.test(data.deviceId) && HEX.test(data.nonce)
           && (!lan || (lan.peerDeviceId === data.deviceId && lan.expiresAt > now()))
           && data.deviceId !== identity.publicIdentity().deviceId && verifyAgentPeerSignature(data.publicKey, { type: value.type, data }, value.signature), 'AGENT_PEER_AUTHENTICATION_FAILED');
-        assert(!lanPairingChannel && !identity.trust() && !identity.pending(), 'AGENT_PAIR_ALREADY_PRESENT');
+        assert(!lanPairingChannel && identity.canPair({ peerDeviceId: data.deviceId, peerPublicKey: data.publicKey }), 'AGENT_PAIR_ALREADY_PRESENT');
+        if (lan?.accept) assert(lan.accept() === true, 'AGENT_OWNER_ACTION_RETIRED');
         const expiresAt = lan ? now() + LAN_APPROVAL_MS : identity.consumeInvitation(data.invitationId), local = identity.publicIdentity();
         const pending = { pairingId: randomUUID(), generation: randomUUID(), peerDeviceId: data.deviceId, peerPublicKey: data.publicKey,
           pairKey: randomBytes(32).toString('hex'), endpoint: null, expiresAt, localApproved: false, remoteApproved: false };
         publishPairing(channel, pending);
+        if (!pairingAuthorized()) return;
         await signed(channel, 'pair.offer', { invitationId: data.invitationId, pairingId: pending.pairingId, generation: pending.generation,
           ...local, peerDeviceId: data.deviceId, peerNonce: data.nonce, pairKey: pending.pairKey,
           ...(lan ? { approvalTtlMs: LAN_APPROVAL_MS } : { expiresAt }) });
@@ -596,7 +652,8 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
           } else {
             const current = identity.pending();
             if (current?.pairingId === pending.pairingId && !current.remoteApproved) identity.approveRemote(pending.pairingId);
-            else assert(current?.remoteApproved || identity.trust()?.pairingId === pending.pairingId, 'AGENT_PAIRING_INVALID');
+            else assert((current?.pairingId === pending.pairingId && current.remoteApproved)
+               || identity.trust(pending.peerDeviceId)?.pairingId === pending.pairingId, 'AGENT_PAIRING_INVALID');
           }
         } else channel.peerCommitted = true;
         await maybeCommit(channel);
@@ -604,7 +661,7 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
       else throw failure('AGENT_PAIRING_APPROVAL_REQUIRED');
       return;
     }
-    const trust = identity.trust(); assert(trust && channel.peerDeviceId === trust.peerDeviceId, 'AGENT_PEER_AUTHENTICATION_FAILED');
+    const trust = channelTrust(channel);
     if (value.type === 'ready') {
       assert(exact(value, ['type', 'data', 'signature']), 'AGENT_PEER_READINESS_INVALID');
       const data = value.data;
@@ -615,7 +672,7 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
         { type: value.type, data }, value.signature), 'AGENT_PEER_AUTHENTICATION_FAILED');
       channel.authenticated = true; cancel(channel.deadline);
       if (channel.candidate) { channel.resolveProof(); return; }
-      if (!await activate(channel) || peer !== channel || channel.socket.destroyed) return;
+      if (!await activate(channel) || !deliveryChannelCurrent(channel) || peer !== channel) return;
       if (peerReady !== data.ready || peerToken !== data.targetToken) {
         peerReady = data.ready; peerToken = data.targetToken; clearTargetDisplay(); notify();
         tracked(advertiseTargetDisplay(channel, true), displayJobs);
@@ -623,7 +680,7 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
       return;
     }
     // Neither a probe nor a TLS-only socket may deliver business frames.
-    assert(!channel.candidate && channel.authenticated && peer === channel, 'AGENT_PEER_AUTHENTICATION_FAILED');
+    assert(!channel.candidate && channel.authenticated && deliveryChannelCurrent(channel), 'AGENT_PEER_AUTHENTICATION_FAILED');
     if (value.type === 'communication.check' || value.type === 'communication.echo') {
       assert(channel.communicationCheck === true, 'AGENT_COMMUNICATION_CHECK_UNSUPPORTED');
       assert(exact(value, ['type', 'data', 'signature']), 'AGENT_PEER_FRAME_INVALID');
@@ -657,7 +714,7 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
       if (data.revision <= channel.targetDisplayRemoteRevision) return;
       // Advance even for an authentic delayed old token: it can never restore a withdrawn view.
       channel.targetDisplayRemoteRevision = data.revision;
-      if (!peerReady || data.targetToken !== peerToken) return;
+      if (peer !== channel || !peerReady || data.targetToken !== peerToken) return;
       if ((session === null && peerTargetDisplay === null) || same(session, peerTargetDisplay)) return;
       peerTargetDisplay = session; displayNotice(); return;
     }
@@ -680,14 +737,16 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
         // Authentic delayed directories cannot restore withdrawn routes.
         if (data.revision <= channel.sessionRemoteRevision) return;
         channel.sessionRemoteRevision = data.revision;
-        remoteSessionRoutes = routes; remoteSessionEpoch = `${trust.pairingId}:${trust.generation}:${channel.binding}`;
-        retireStaleSessions(); sessionDirectoryNotice(); notify(); return;
+        channel.remoteSessionRoutes = routes; channel.remoteSessionEpoch = `${trust.pairingId}:${trust.generation}:${channel.binding}`;
+        retireStaleSessions(channel); sessionDirectoryNotice(channel);
+        if (peer === channel) notify(); else displayNotice();
+        return;
       }
       assert(typeof data.requestId === 'string' && UUID.test(data.requestId), 'AGENT_SESSION_MESSAGE_INVALID');
       if (value.type === 'session.message') { receiveSessionMessage(channel, data, trust); return; }
 
       assert(refused ? data.code === SESSION_REFUSAL_CODE : data.committed === true && SESSION_DELIVERIES.has(data.delivery), 'AGENT_SESSION_ACK_INVALID');
-      const waiter = sessionPending.get(data.requestId), pending = waiter?.channel === channel ? waiter : null;
+      const pending = channel.sessionPending.get(data.requestId);
       if (!pending) {
         // Prove this exact route/ID was issued on this channel, however long ago.
         // A matching late/repeated reply is inert, never a substitute for a live waiter.
@@ -696,10 +755,11 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
       }
       const expected = pending.envelope;
       assert(SESSION_ROUTE_KEYS.every(key => data[key] === expected[key]), 'AGENT_SESSION_ACK_INVALID');
-      assert(remoteSessionEpoch && sessionRouteCurrent(expected), 'AGENT_SESSION_ROUTE_STALE');
+      assert(sessionRouteCurrent(channel, expected), 'AGENT_SESSION_ROUTE_STALE');
       pending.finish(null, refused ? SESSION_REFUSED : { committed: true, delivery: data.delivery, modelProcessed: false });
       return;
     }
+    assert(peer === channel, 'AGENT_PEER_NOT_READY');
     const scope = currentScope(), version = authorityVersion;
     assert(scope, 'AGENT_PEER_NOT_READY');
     if (value.type === 'message') {
@@ -725,7 +785,9 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
     } else throw failure('AGENT_PEER_FRAME_INVALID');
   }
   function frameFailure(channel, cause) {
-    if (channel.candidate) channel.rejectProof(cause); else error(cause);
+    if (channel.mode === 'invite' && !pairingAuthorized()) return;
+    if (channel.candidate) channel.rejectProof(cause);
+    else if (peer === channel || !identity.snapshot().paired || channel.pairingId === identity.snapshot().pairingId) error(cause);
     closeChannel(channel, codeOf(cause));
   }
   function attach(socket, info) {
@@ -737,7 +799,8 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
     const channel = { ...info, socket, binding: info.mode === 'pair' ? socket.exportKeyingMaterial(32, 'EXPORTER-DualTransfer-Agent-v1').toString('hex') : null,
       communicationCheck: sessionMultiplex || socket.alpnProtocol === COMMUNICATION_ALPN, sessionMultiplex, sessionRefusal,
       targetDisplay, targetDisplayRemoteRevision: 0, targetDisplayPublication: null,
-      sessionRemoteRevision: 0, sessionAdvertised: new Set(),
+      sessionRemoteRevision: 0, sessionAdvertised: new Set(), sessionPending: new Map(),
+      remoteSessionRoutes: Object.freeze([]), remoteSessionEpoch: null,
       sessionRequestKey: sessionMultiplex && info.mode === 'pair' && !info.candidate ? randomBytes(32) : null, sessionRequestSequence: 0,
       sessionDeliveries: new Map(), sessionInFlight: new Map(), sessionDeliveryCount: 0,
       buffer: Buffer.alloc(0), chain: Promise.resolve(), queued: 0, sent: new Map(), acknowledged: new Map(), deadline: null };
@@ -751,8 +814,11 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
       channel.rejectJoin?.(failure('AGENT_PEER_DISCONNECTED')); channel.rejectProof?.(failure('AGENT_PEER_DISCONNECTED'));
       if (lanPairingChannel === channel) {
         lanPairingChannel = null;
-        if (live && !quiescing && !stopping && !channel.localCommitted) { state = 'listening'; notify(); }
-        if (channel.localCommitted && channel.role === 'joiner') scheduleReconnect(0);
+        if (live && !quiescing && !stopping) {
+          if (!identity.snapshot().paired) state = 'listening';
+          displayNotice();
+        }
+        if (channel.localCommitted && channel.role === 'joiner') scheduleReconnect(channel.peerDeviceId, 0);
       }
       clearPeer(channel);
     });
@@ -778,7 +844,7 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
       channel.deadline = later(() => { channel.rejectProof?.(failure('AGENT_PEER_CONNECT_TIMEOUT')); closeChannel(channel); }, handshakeTimeoutMs);
       // Normal peers send their proof immediately, before admission. A probe
       // sends no signed-ready, so it cannot displace the remote healthy peer.
-      if (!channel.candidate) tracked(readyFrame(channel, true).catch(cause => { error(cause); closeChannel(channel); }));
+      if (!channel.candidate) tracked(readyFrame(channel, true).catch(cause => frameFailure(channel, cause)));
     } else channel.deadline = later(() => closeChannel(channel), handshakeTimeoutMs);
     return channel;
   }
@@ -788,12 +854,25 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
     return { minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', ciphers: CIPHER, honorCipherOrder: true,
       ALPNProtocols: [SESSION_REFUSAL_ALPN, TARGET_DISPLAY_ALPN, SESSION_ALPN, COMMUNICATION_ALPN], handshakeTimeout: handshakeTimeoutMs };
   }
-  function scheduleReconnect(delay = reconnectMs) {
-    if (!live || quiescing || reconnectTimer || dialing || !identity.trust()?.endpoint) return;
-    reconnectTimer = later(() => { reconnectTimer = null; tracked(connectTrusted().catch(cause => { if (live) { error(cause); scheduleReconnect(); } }), connectionJobs); }, delay);
+  function scheduleReconnect(device, delay = reconnectMs) {
+    if (!live || stopping || quiescing || reconnectTimers.has(device) || dialing.has(device) || peers.has(device)) return;
+    let trust;
+    try { trust = identity.trust(device); } catch { return; }
+    if (!trust?.endpoint) return;
+    reconnectTimers.set(device, later(() => {
+      reconnectTimers.delete(device);
+      tracked(connectTrusted(device).catch(cause => {
+        if (live && !stopping && !quiescing) {
+          if (identity.snapshot().pairingId === trust.pairingId) error(cause);
+          // A re-approved pair may have arrived while the previous socket held this dial lane.
+          scheduleReconnect(device);
+        }
+      }), connectionJobs);
+    }, delay));
   }
   async function dial(info, key, endpoint, onSocket) {
-    active(); assert(!dialing, 'AGENT_PEER_CONNECTION_PENDING'); dialing = true;
+    const lane = info.mode === 'pair' ? info.peerDeviceId : null;
+    active(); assert(!dialing.has(lane), 'AGENT_PEER_CONNECTION_PENDING'); dialing.add(lane);
     try {
       return await tracked(new Promise((resolve, reject) => {
         // PSK-only no-certificate branch, not a generic PKIX exception. TLS
@@ -817,7 +896,7 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
           } catch (cause) { socket.destroy(); reject(cause); }
         });
       }), connectionJobs);
-    } finally { dialing = false; }
+    } finally { dialing.delete(lane); }
   }
   async function joinPairing(channel, invitationId) {
     const joined = tracked(new Promise((resolve, reject) => { channel.resolveJoin = resolve; channel.rejectJoin = reject; }), connectionJobs);
@@ -826,10 +905,10 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
     await signed(channel, 'pair.hello', { invitationId, ...identity.publicIdentity(), nonce: channel.nonce });
     return joined;
   }
-  async function connectTrusted() {
-    active(); const trust = identity.trust(); if (!trust?.endpoint || peer) return;
+  async function connectTrusted(device) {
+    active(); const trust = identity.trust(device); if (!trust?.endpoint || peers.has(device)) return;
     const local = identity.publicIdentity();
-    await dial({ mode: 'pair', role: 'joiner', peerDeviceId: trust.peerDeviceId,
+    await dial({ mode: 'pair', role: 'joiner', peerDeviceId: device, pairingId: trust.pairingId, generation: trust.generation,
       pskIdentity: `pair:${trust.pairingId}:${local.deviceId}` }, Buffer.from(trust.pairKey, 'hex'), trust.endpoint);
   }
   async function drain(includeConnections = false) {
@@ -864,9 +943,8 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
       quiesceBarrier = await beginRuntimeBarrierAsync(runtime, 'transport-stop');
       notify();
       communication?.finish('AGENT_PEER_STOPPED');
-      for (const pending of [...sessionPending.values()]) pending.finish('AGENT_PEER_STOPPED');
-      clearSessionDirectory();
-      for (const timer of [...timers]) cancel(timer); reconnectTimer = null;
+      for (const channel of peers.values()) retireSessionChannel(channel, 'AGENT_PEER_STOPPED');
+      for (const timer of [...timers]) cancel(timer); reconnectTimers.clear();
       for (const channel of channels) channel.rejectJoin?.(failure('AGENT_PEER_STOPPED'));
       for (const socket of sockets) socket.destroy();
       return snapshot();
@@ -896,24 +974,32 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
             try {
               if (!live || quiescing || typeof id !== 'string' || id.length > 128) return null;
               if (id.startsWith('invite:')) {
+                if (!pairingAuthorized()) return null;
                 const invitationId = id.slice(7), key = identity.invitationKey(invitationId);
                 if (key) serverAuth.set(socket, { mode: 'invite', role: 'inviter', invitationId, pskIdentity: id, key }); return key;
               }
-              const trust = identity.trust();
-              if (id.startsWith('lan:')) {
-                const invitationId = id.slice(4);
-                if (trust || identity.pending() || lanPairingChannel || !UUID.test(invitationId)) return null;
-                const credential = takeLanPairing(invitationId, socket.remoteAddress);
-                if (!validLanCredential(credential, invitationId)) return null;
+              const shortCode = id.startsWith('lan-code:');
+              if (shortCode || id.startsWith('lan:')) {
+                if (!pairingAuthorized()) return null;
+                const invitationId = id.slice(shortCode ? 9 : 4);
+                if (!identity.canPair() || lanPairingChannel || !UUID.test(invitationId)) return null;
+                const credential = shortCode ? takeLanCode(invitationId, socket.remoteAddress, socket.localAddress, socket.localPort)
+                  : takeLanPairing(invitationId, socket.remoteAddress);
+                if (shortCode && Buffer.isBuffer(credential?.key)) socket.once('close', () => credential.key.fill(0));
+                if (!validLanCredential(credential, invitationId) || (shortCode && typeof credential.accept !== 'function')
+                  || !identity.canPair({ peerDeviceId: credential.peerDeviceId })) return null;
                 const { key, expiresAt, peerDeviceId } = credential;
-                serverAuth.set(socket, { mode: 'invite', role: 'inviter', invitationId, pskIdentity: id, key,
-                  lan: { id: invitationId, expiresAt, peerDeviceId } });
+                serverAuth.set(socket, { mode: 'invite', role: 'inviter', invitationId, pskIdentity: id, key, shortCode,
+                  lan: { id: invitationId, expiresAt, peerDeviceId, ...(shortCode ? { accept: credential.accept } : {}) } });
                 return key;
               }
               const parts = id.split(':');
-              if (parts.length === 3 && parts[0] === 'pair' && trust?.pairingId === parts[1] && trust.peerDeviceId === parts[2]) {
+              if (parts.length === 3 && parts[0] === 'pair' && UUID.test(parts[2])) {
+                const trust = identity.trust(parts[2]);
+                if (!trust || trust.pairingId !== parts[1]) return null;
                 const key = Buffer.from(trust.pairKey, 'hex');
-                serverAuth.set(socket, { mode: 'pair', role: 'inviter', peerDeviceId: trust.peerDeviceId, pskIdentity: id, key }); return key;
+                serverAuth.set(socket, { mode: 'pair', role: 'inviter', peerDeviceId: trust.peerDeviceId,
+                  pairingId: trust.pairingId, generation: trust.generation, pskIdentity: id, key }); return key;
               }
             } catch {} return null;
           } }, socket => {
@@ -922,8 +1008,10 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
             const rejected = validateAgentPskServerIdentity({ expectedIdentity: info.pskIdentity, selectedIdentity: info.pskIdentity,
               key: info.key, protocol: socket.getProtocol(), cipher: socket.getCipher()?.name, certificate: socket.getPeerCertificate(true) });
             if (rejected) throw rejected;
-            const { key, ...channelInfo } = info; serverAuth.delete(socket); attach(socket, channelInfo);
-          } catch (cause) { error(cause); socket.destroy(); }
+            const { key, shortCode, ...channelInfo } = info;
+            serverAuth.delete(socket); if (shortCode) key.fill(0);
+            attach(socket, channelInfo);
+          } catch (cause) { if (!identity.snapshot().paired) error(cause); socket.destroy(); }
         });
         server.maxConnections = 8; server.on('connection', watch); server.on('tlsClientError', () => {});
         server.on('error', cause => { if (started && live) error(cause); });
@@ -935,7 +1023,9 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
         assertStarting();
         const actual = readAgentPeerListener(server, true); assert(actual.port !== null, 'AGENT_IDENTITY_LISTENER_INVALID');
         identity.pinListener(actual.port); // Durable commit precedes admission and all publication.
-        live = true; active(); started = true; state = identity.snapshot().paired ? 'paired' : 'listening'; notify(); scheduleReconnect(0); return snapshot();
+        live = true; active(); started = true; state = identity.snapshot().paired ? 'paired' : 'listening'; notify();
+        for (const item of identity.snapshot().devices) scheduleReconnect(item.deviceId, 0);
+        return snapshot();
       })().catch(async cause => {
         // A deliberate retirement is joined by stop after its barrier ACK; this
         // exact local error is not a second startup cleanup or a native failure.
@@ -946,7 +1036,7 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
         let cleanupBarrier;
         try {
           cleanupBarrier = await beginRuntimeBarrierAsync(runtime, 'startup-cleanup');
-          for (const timer of [...timers]) cancel(timer); reconnectTimer = null;
+          for (const timer of [...timers]) cancel(timer); reconnectTimers.clear();
           await closeNetwork(); await drain(true); await cleanupBarrier?.complete();
         } catch (cleanup) {
           await failRuntimeBarrierAsync(runtime, cleanupBarrier, cleanup, 'startup-cleanup');
@@ -959,33 +1049,35 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
     async createInvitation(options = {}, authorization) {
       owner(authorization); assert(!lanPairingChannel, 'AGENT_PAIR_ALREADY_PRESENT');
       const invitation = identity.createInvitation(options);
-      const encoded = 'dtagent1.' + Buffer.from(JSON.stringify(invitation)).toString('base64url'); notify();
+      const encoded = 'dtagent1.' + Buffer.from(JSON.stringify(invitation)).toString('base64url'); displayNotice();
       return Object.freeze({ invitation: encoded, expiresAt: invitation.expiresAt, deviceId: invitation.deviceId,
         fingerprint: identity.snapshot().fingerprint, port: server.address().port });
     },
     async connectInvitation({ invitation, host: peerHost, port: peerPort } = {}, authorization) {
-      owner(authorization); assert(!lanPairingChannel && !identity.trust() && !identity.pending(), 'AGENT_PAIR_ALREADY_PRESENT');
+      owner(authorization); assert(!lanPairingChannel && identity.canPair(), 'AGENT_PAIR_ALREADY_PRESENT');
       assert(typeof invitation === 'string' && invitation.length <= 4096 && /^dtagent1\.[A-Za-z0-9_-]+$(?![\s\S])/.test(invitation), 'AGENT_INVITATION_INVALID');
       let decoded; try { decoded = JSON.parse(Buffer.from(invitation.slice(9), 'base64url').toString('utf8')); } catch { throw failure('AGENT_INVITATION_INVALID'); }
       assert(exact(decoded, ['version', 'invitationId', 'key', 'expiresAt', 'deviceId', 'publicKey']) && decoded.version === 1
         && UUID.test(decoded.invitationId) && HEX.test(decoded.key) && UUID.test(decoded.deviceId) && decoded.deviceId !== identity.publicIdentity().deviceId
         && Number.isSafeInteger(decoded.expiresAt) && decoded.expiresAt > now() && decoded.expiresAt - now() <= 300000, 'AGENT_INVITATION_INVALID');
       const endpoint = validateAgentPeerEndpoint({ host: peerHost, port: peerPort });
+      assert(identity.canPair({ peerDeviceId: decoded.deviceId, peerPublicKey: decoded.publicKey }), 'AGENT_PAIR_ALREADY_PRESENT');
       const channel = await dial({ mode: 'invite', role: 'joiner', invitation: decoded, endpoint, pskIdentity: `invite:${decoded.invitationId}` }, Buffer.from(decoded.key, 'hex'), endpoint);
       return joinPairing(channel, decoded.invitationId);
     },
-    async connectLanCandidate({ credential, host: peerHost, port: peerPort } = {}, authorization, signal) {
+    async connectLanCandidate({ credential, host: peerHost, port: peerPort, localAddress } = {}, authorization, signal) {
       const guard = () => { owner(authorization); assert(!signal?.aborted, 'AGENT_OWNER_ACTION_RETIRED'); };
-      guard(); assert(!lanPairingChannel && !identity.trust() && !identity.pending(), 'AGENT_PAIR_ALREADY_PRESENT');
-      const id = credential?.id;
-      assert(validLanCredential(credential, id) && isIPv4(peerHost), 'AGENT_LAN_CANDIDATE_STALE');
+      guard(); assert(!lanPairingChannel && identity.canPair(), 'AGENT_PAIR_ALREADY_PRESENT');
+      const id = credential?.id, shortCode = localAddress !== undefined;
+      assert(validLanCredential(credential, id) && isIPv4(peerHost) && (!shortCode || isIPv4(localAddress)), 'AGENT_LAN_CANDIDATE_STALE');
       const endpoint = validateAgentPeerEndpoint({ host: peerHost, port: peerPort });
       const { peerDeviceId, expiresAt, key } = credential;
+      assert(identity.canPair({ peerDeviceId }), 'AGENT_PAIR_ALREADY_PRESENT');
       let socket;
       const aborted = () => socket?.destroy();
       try {
         const channel = await dial({ mode: 'invite', role: 'joiner', lan: { id, peerDeviceId, expiresAt }, endpoint,
-          pskIdentity: `lan:${id}` }, key, endpoint, owned => {
+          pskIdentity: `${shortCode ? 'lan-code' : 'lan'}:${id}` }, key, shortCode ? { ...endpoint, localAddress } : endpoint, owned => {
           socket = owned;
           signal?.addEventListener('abort', aborted, { once: true }); if (signal?.aborted) aborted();
         });
@@ -996,18 +1088,19 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
       finally { signal?.removeEventListener('abort', aborted); }
     },
     updateEndpoint({ pairingId, host: peerHost, port: peerPort } = {}, authorization, signal) {
-      owner(authorization); const captured = identity.trust();
-      assert(captured && captured.pairingId === pairingId, 'AGENT_PEER_ENDPOINT_STALE');
+      owner(authorization); const captured = trustByPairingId(pairingId);
+      assert(captured, 'AGENT_PEER_ENDPOINT_STALE');
       const endpoint = validateAgentPeerEndpoint({ host: peerHost, port: peerPort });
       const guard = () => { owner(authorization); assert(!signal?.aborted, 'AGENT_OWNER_ACTION_RETIRED'); };
-      guard(); cancel(reconnectTimer); reconnectTimer = null;
+      const device = captured.peerDeviceId;
+      guard(); cancel(reconnectTimers.get(device)); reconnectTimers.delete(device);
       return tracked((async () => {
         let socket, channel, closed, committed = false;
         const aborted = () => socket?.destroy();
         try {
           const local = identity.publicIdentity();
-          channel = await dial({ mode: 'pair', role: 'joiner', candidate: true, peerDeviceId: captured.peerDeviceId,
-            pskIdentity: `pair:${captured.pairingId}:${local.deviceId}` }, Buffer.from(captured.pairKey, 'hex'), endpoint, owned => {
+          channel = await dial({ mode: 'pair', role: 'joiner', candidate: true, peerDeviceId: device,
+            pairingId: captured.pairingId, generation: captured.generation, pskIdentity: `pair:${captured.pairingId}:${local.deviceId}` }, Buffer.from(captured.pairKey, 'hex'), endpoint, owned => {
             socket = owned; closed = new Promise(resolve => owned.once('close', resolve));
             signal?.addEventListener('abort', aborted, { once: true }); if (signal?.aborted) aborted();
           });
@@ -1021,22 +1114,25 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
           if (closed) await closed;
           // Only this probe's accepted frame chain, never a set containing this job.
           if (channel) await channel.chain;
-          if (committed) scheduleReconnect(0); else if (live && !quiescing) scheduleReconnect();
+          scheduleReconnect(device, committed ? 0 : reconnectMs);
         }
       })(), connectionJobs);
     },
     async approvePairing({ pairingId } = {}, authorization) {
       owner(authorization); assert(typeof pairingId === 'string' && UUID.test(pairingId), 'AGENT_PAIRING_INVALID');
-      if (identity.trust()?.pairingId === pairingId) return snapshot();
+      if (trustByPairingId(pairingId)) return snapshot();
       const channel = pairChannels.get(pairingId);
       const pending = channel?.lan && lanPairingChannel === channel ? channel.pending : identity.pending();
       assert(channel && !channel.socket.destroyed && pending?.pairingId === pairingId, 'AGENT_PAIRING_INVALID');
       assert(pending.expiresAt > now(), 'AGENT_PAIRING_EXPIRED');
+      assert(pairingAuthorized(), 'AGENT_OWNER_ACTION_RETIRED');
       if (pending.localApproved) return snapshot();
       if (channel.lan) pending.localApproved = true; else identity.approveLocal(pairingId);
-      notify();
+      displayNotice();
+      assert(pairingAuthorized(), 'AGENT_OWNER_ACTION_RETIRED');
       await signed(channel, 'pair.approve', { pairingId, generation: pending.generation, deviceId: identity.publicIdentity().deviceId });
-      await maybeCommit(channel); return snapshot();
+      await maybeCommit(channel);
+      assert(pairingAuthorized(), 'AGENT_OWNER_ACTION_RETIRED'); return snapshot();
     },
     async rejectPairing({ pairingId } = {}, authorization) {
       owner(authorization); const channel = pairChannels.get(pairingId);
@@ -1045,14 +1141,24 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
         closeChannel(channel); return snapshot();
       }
       identity.rejectPairing(pairingId);
-      if (channel) closeChannel(channel); state = 'listening'; notify(); return snapshot();
+      if (channel) closeChannel(channel);
+      if (!identity.snapshot().paired) state = 'listening';
+      displayNotice(); return snapshot();
     },
     async forgetPairing({ pairingId } = {}, authorization) {
-      owner(authorization); identity.forgetPairing(pairingId); localReady = false; localToken = null;
-      localTargetDisplay = null; localDisplayToken = null; clearTargetDisplay();
-      // Trust is gone; retire the active reference before the asynchronous socket close.
-      if (peer) closeChannel(peer); clearSessionDirectory(); sessionReceived.clear();
-      peer = null; peerReady = false; peerToken = null; state = 'listening'; notify(); return snapshot();
+      owner(authorization); const captured = trustByPairingId(pairingId);
+      assert(captured, 'AGENT_PAIRING_INVALID');
+      const device = captured.peerDeviceId, primary = identity.snapshot().pairingId === pairingId;
+      identity.forgetPairing(pairingId);
+      cancel(reconnectTimers.get(device)); reconnectTimers.delete(device); sessionReceived.delete(device);
+      const channel = peers.get(device);
+      // Trust is gone; retire only this active reference before native close.
+      if (primary) { localReady = false; localToken = null; localTargetDisplay = null; localDisplayToken = null; }
+      if (channel) { closeChannel(channel); clearPeer(channel); }
+      else if (primary) { state = 'listening'; clearTargetDisplay(); notify(); }
+      else displayNotice();
+      sessionDirectoryNotice({ peerDeviceId: device, remoteSessionRoutes: [], remoteSessionEpoch: null }, true);
+      return snapshot();
     },
     async setTargetReadiness(value, authorization) {
       const valid = exact(value, ['ready', 'localTargetToken']) && typeof value.ready === 'boolean'
@@ -1121,18 +1227,38 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
       assert(exact(handlers, ['onRoutes', 'onMessage']) && typeof handlers.onRoutes === 'function'
         && typeof handlers.onMessage === 'function', 'AGENT_SESSION_CALLBACKS_REQUIRED');
       sessionOnRoutes = handlers.onRoutes; sessionOnMessage = handlers.onMessage;
-      sessionDirectoryNotice(); return snapshot();
+      for (const channel of peers.values()) if (channel.remoteSessionEpoch) sessionDirectoryNotice(channel);
+      return snapshot();
     },
-    async setSessionRoutes(routes, authorization) {
+    async setSessionRoutes(routes, authorization, restricted = []) {
       owner(authorization); const validated = sessionRoutes(routes);
-      localSessionRoutes = validated; retireStaleSessions();
-      const channel = peer;
-      if (channel?.sessionMultiplex && channel.authenticated && !channel.candidate && !channel.socket.destroyed) await advertiseSessions(channel);
+      assert(Array.isArray(restricted) && restricted.length <= 32 && restricted.every(id => typeof id === 'string' && SESSION.test(id)),
+        'AGENT_SESSION_ROUTES_INVALID');
+      primarySessions = new Set(restricted); localSessionRoutes = validated;
+      for (const channel of peers.values()) {
+        retireStaleSessions(channel);
+        if (channel === peer || !channel.sessionMultiplex || !deliveryChannelCurrent(channel) || channel.sessionPublication) continue;
+        // A slow extra device must not hold the original publication or tick.
+        channel.sessionPublication = true;
+        tracked((async () => {
+          try {
+            let last;
+            while (deliveryChannelCurrent(channel) && last !== localSessionRoutes) {
+              try { owner(authorization); } catch { return; }
+              last = localSessionRoutes;
+              await advertiseSessions(channel);
+            }
+          } catch (cause) {
+            if (deliveryChannelCurrent(channel)) frameFailure(channel, cause);
+          } finally { channel.sessionPublication = false; }
+        })());
+      }
+      if (peer?.sessionMultiplex && deliveryChannelCurrent(peer)) await advertiseSessions(peer);
       return snapshot();
     },
     async sendSessionMessage(value, authorization, { signal, timeoutMs = 10000, onAttempt } = {}) {
       owner(authorization);
-      const trust = identity.trust(), channel = peer;
+      const envelope = sessionEnvelope(value), trust = identity.trust(envelope.targetDeviceId), channel = peers.get(envelope.targetDeviceId);
       assert(trust, 'AGENT_PAIRING_REQUIRED');
       assert(channel && !channel.candidate && channel.authenticated && !channel.socket.destroyed, 'AGENT_PEER_DISCONNECTED');
       // Capability failure precedes signing, randomness, waiters, and all application writes.
@@ -1142,8 +1268,8 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
         && (signal === undefined || signal instanceof AbortSignal)
         && (onAttempt === undefined || typeof onAttempt === 'function'), 'AGENT_PEER_OPTIONS_INVALID');
       assert(!signal?.aborted, 'AGENT_OWNER_ACTION_RETIRED');
-      const envelope = sessionEnvelope(value);
-      assert(remoteSessionEpoch && sessionRouteCurrent(envelope), 'AGENT_SESSION_ROUTE_STALE');
+      assert(sessionRouteCurrent(channel, envelope), 'AGENT_SESSION_ROUTE_STALE');
+      const { sessionPending } = channel;
       assert(sessionPending.size < 64, 'AGENT_PEER_BACKPRESSURE');
       const requestId = issueSessionRequest(channel, envelope);
       return tracked(new Promise((resolve, reject) => {
@@ -1157,12 +1283,12 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
             owner(authorization); assert(!signal?.aborted, 'AGENT_OWNER_ACTION_RETIRED');
             const current = sessionContext(channel);
             assert(current.pairingId === trust.pairingId && current.generation === trust.generation
-              && current.peerDeviceId === trust.peerDeviceId && sessionRouteCurrent(envelope), 'AGENT_SESSION_ROUTE_STALE');
+              && current.peerDeviceId === trust.peerDeviceId && sessionRouteCurrent(channel, envelope), 'AGENT_SESSION_ROUTE_STALE');
             if (result === SESSION_REFUSED) reject(createAgentPeerSessionRefusal());
             else resolve(Object.freeze(result));
           } catch (cause) { reject(cause); }
         };
-        sessionPending.set(requestId, { channel, envelope, finish });
+        sessionPending.set(requestId, { envelope, finish });
         timer = later(() => finish('AGENT_SESSION_MESSAGE_TIMEOUT'), timeoutMs);
         signal?.addEventListener('abort', aborted, { once: true });
         if (signal?.aborted) { aborted(); return; }
@@ -1189,7 +1315,7 @@ export function createAgentPeerTransport({ directory, host = '127.0.0.1', port =
       stopping = Promise.resolve().then(async () => {
         await quiet;
         live = false; localReady = false; localToken = null; peerReady = false; peerToken = null; state = 'stopping'; notify();
-        for (const timer of [...timers]) cancel(timer); reconnectTimer = null;
+        for (const timer of [...timers]) cancel(timer); reconnectTimers.clear();
         for (const channel of channels) channel.rejectJoin?.(failure('AGENT_PEER_STOPPED'));
         for (const socket of sockets) socket.destroy();
         if (starting) { try { await starting; } catch {} }
